@@ -28,7 +28,9 @@
 #include <opm/io/eclipse/SummaryNode.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <charconv>
 #include <cstddef>
 #include <cstring>
 #include <ctime>
@@ -106,7 +108,7 @@ namespace {
     }
 
 
-    bool is_total(const std::string& key)
+    bool is_total(std::string_view key)
     {
         static const std::vector<std::string> totals = {
             "OPT"  , "GPT"  , "WPT" , "GIT", "WIT", "GLIT", "OPTF" , "OPTS" , "OIT"  , "OVPT" , "OVIT" , "MWT" ,
@@ -129,18 +131,62 @@ namespace {
             "WITFRAC", "GITFRAC", "OITFRAC",
         };
 
-        auto sep_pos = key.find(':');
+        // The totals by their first letter, so that a key is compared only
+        // with the totals that can match it.
+        static const auto totals_by_letter = []()
+        {
+            auto by_letter = std::array<std::vector<std::string_view>, 256>{};
+            for (const auto& total : totals) {
+                by_letter[static_cast<unsigned char>(total.front())].push_back(total);
+            }
+            return by_letter;
+        }();
+
+        const auto sep_pos = key.find(':');
 
         // Starting with ':' - that is probably broken?!
         if (sep_pos == 0)
             return false;
 
-        if (sep_pos == std::string::npos) {
-            return std::ranges::any_of(totals,
-                                       [&key](const auto& total)
-                                       { return key.compare(1, total.size(), total) == 0; });
-        } else
-            return is_total(key.substr(0,sep_pos));
+        // The keyword without its first letter, which is the category (F,
+        // G, W, C, ...), and without the well, group or number after ':'.
+        const auto keyword = key.substr(0, sep_pos);
+        if (keyword.size() < 2) {
+            return false;
+        }
+
+        const auto quantity = keyword.substr(1);
+        return std::ranges::any_of(totals_by_letter[static_cast<unsigned char>(quantity.front())],
+                                   [quantity](const std::string_view total)
+                                   { return quantity.starts_with(total); });
+    }
+
+    // The summary state key "var:name" of a well or group variable,
+    // written into 'buffer'.
+    const std::string& make_key(std::string&           buffer,
+                                const std::string_view var,
+                                const std::string_view name)
+    {
+        buffer.assign(var);
+        buffer += ':';
+        buffer += name;
+        return buffer;
+    }
+
+    // The summary state key "var:name:num" of a connection or segment
+    // variable, written into 'buffer'.
+    const std::string& make_key(std::string&           buffer,
+                                const std::string_view var,
+                                const std::string_view name,
+                                const std::size_t      num)
+    {
+        make_key(buffer, var, name);
+        buffer += ':';
+
+        auto digits = std::array<char, std::numeric_limits<std::size_t>::digits10 + 1>{};
+        const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), num).ptr;
+        buffer.append(digits.data(), end);
+        return buffer;
     }
 
     template <class T>
@@ -399,7 +445,7 @@ namespace Opm
                                        const std::string& var,
                                        const double       value)
     {
-        auto& val_ref  = this->values[fmt::format("{}:{}", var, well)];
+        auto& val_ref  = this->values[make_key(this->key_buffer_, var, well)];
         auto& wval_ref = this->well_values[var][well];
 
         if (is_total(var)) {
@@ -428,7 +474,7 @@ namespace Opm
                                         const SummaryConfigNode::Type type,
                                         const double       value)
     {
-        auto& val_ref  = this->values[fmt::format("{}:{}", var, group)];
+        auto& val_ref  = this->values[make_key(this->key_buffer_, var, group)];
         auto& gval_ref = this->group_values[var][group];
 
         if (type == SummaryConfigNode::Type::Total) {
@@ -494,9 +540,7 @@ namespace Opm
                                        const std::size_t  global_index,
                                        const double       value)
     {
-        this->conn_key_buffer_.clear();
-        fmt::format_to(std::back_inserter(this->conn_key_buffer_), "{}:{}:{}", var, well, global_index);
-        auto& val_ref  = this->values[this->conn_key_buffer_];
+        auto& val_ref  = this->values[make_key(this->key_buffer_, var, well, global_index)];
         auto& cval_ref = this->conn_values[var][well][global_index];
 
         if (type == SummaryConfigNode::Type::Total) {
@@ -513,7 +557,7 @@ namespace Opm
                                           const std::size_t  segment,
                                           const double       value)
     {
-        auto& val_ref  = this->values[fmt::format("{}:{}:{}", var, well, segment)];
+        auto& val_ref  = this->values[make_key(this->key_buffer_, var, well, segment)];
         auto& sval_ref = this->segment_values[var][well][segment];
 
         if (is_total(var)) {

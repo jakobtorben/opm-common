@@ -699,11 +699,65 @@ struct quantity {
 
 
 /*
- * Efficiency factors of the wells that contribute to a group, field or region
- * vector, keyed by well name.  A hash map since these vectors look up the
- * factor of each of their wells.
+ * Efficiency factors of the wells that contribute to a summary vector, by
+ * well name.  Vectors of many wells (group, field and region vectors) look
+ * up the factor of each of their wells, so long lists get a hash index;
+ * short lists are searched.
  */
-using EffFactors = std::unordered_map<std::string, double>;
+class EffFactors
+{
+public:
+    void clear()
+    {
+        this->factors_.clear();
+        this->index_.clear();
+    }
+
+    void reserve(const std::size_t size)
+    {
+        this->factors_.reserve(size);
+    }
+
+    void add(const std::string& name, const double factor)
+    {
+        this->factors_.emplace_back(name, factor);
+    }
+
+    // Call after the last add().
+    void buildIndex()
+    {
+        if (this->factors_.size() <= maxSearchSize) {
+            return;
+        }
+
+        this->index_.reserve(this->factors_.size());
+        for (const auto& [name, factor] : this->factors_) {
+            // Keeps the first factor of a name, as the search does.
+            this->index_.emplace(name, factor);
+        }
+    }
+
+    // The factor of the named well, or 1 if there is none.
+    double get(const std::string& name) const
+    {
+        if (! this->index_.empty()) {
+            const auto it = this->index_.find(name);
+            return (it != this->index_.end()) ? it->second : 1.0;
+        }
+
+        const auto it = std::ranges::find_if(this->factors_,
+                                             [&name](const auto& elem)
+                                             { return elem.first == name; });
+
+        return (it != this->factors_.end()) ? it->second : 1.0;
+    }
+
+private:
+    static constexpr std::size_t maxSearchSize = 16;
+
+    std::vector<std::pair<std::string, double>> factors_{};
+    std::unordered_map<std::string, double> index_{};
+};
 
 /*
  * All functions must have the same parameters, so they're gathered in a struct
@@ -858,9 +912,7 @@ template <>
 
 double efac(const EffFactors& eff_factors, const std::string& name)
 {
-    const auto it = eff_factors.find(name);
-
-    return (it != eff_factors.end()) ? it->second : 1.0;
+    return eff_factors.get(name);
 }
 
 inline bool
@@ -4727,8 +4779,10 @@ void EfficiencyFactor::setFactors(const Opm::EclIO::SummaryNode&       node,
                 group_ptr = nullptr;
         }
 
-        this->factors.emplace(well->name(), eff_factor);
+        this->factors.add(well->name(), eff_factor);
     }
+
+    this->factors.buildIndex();
 }
 
 namespace Evaluator {

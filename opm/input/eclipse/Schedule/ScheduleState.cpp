@@ -174,7 +174,10 @@ ScheduleState::ScheduleState(const ScheduleState& src, const time_point& start_t
     // e.g. because of above or because of NEXTSTEP in ACTIONX
     this->m_tuning.TSINIT.reset();
 
-    {
+    // Copy the UDQ configuration only if something is cleared: the copy
+    // is made for every report step, also each time the later report steps
+    // are rebuilt after an action.
+    if (this->udq().has_pending_assignments_or_update_next()) {
         auto new_udq = this->udq();
 
         const auto pending_chng = new_udq.clear_pending_assignments();

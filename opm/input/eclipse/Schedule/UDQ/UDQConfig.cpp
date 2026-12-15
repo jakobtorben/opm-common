@@ -444,6 +444,14 @@ namespace Opm {
         return update;
     }
 
+    bool UDQConfig::has_pending_assignments_or_update_next() const
+    {
+        return ! this->pending_assignments_.empty()
+            || std::any_of(this->m_definitions.begin(), this->m_definitions.end(),
+                           [](const auto& def)
+                           { return def.second.status().first == UDQUpdate::NEXT; });
+    }
+
     void UDQConfig::eval_assign(const WellMatcher&    wm,
                                 const GroupOrder&     go,
                                 SegmentMatcherFactory create_segment_matcher,

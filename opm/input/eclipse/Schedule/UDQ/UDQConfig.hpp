@@ -374,6 +374,11 @@ namespace Opm {
         /// and to prepare for the next report step.
         bool clear_update_next_for_new_report_step();
 
+        /// Whether clear_pending_assignments() or
+        /// clear_update_next_for_new_report_step() would change anything.
+        /// Lets a new report step copy the configuration only if needed.
+        bool has_pending_assignments_or_update_next() const;
+
         /// Apply all pending assignments.
         ///
         /// Assigns new UDQ values to both the summary and UDQ state objects.

@@ -18,6 +18,7 @@
 */
 
 #include <opm/input/eclipse/Schedule/Schedule.hpp>
+#include <opm/input/eclipse/Schedule/ScheduleRerunTimings.hpp>
 #include <opm/input/eclipse/EclipseState/Grid/LgrCollection.hpp>
 
 #include <opm/io/eclipse/rst/state.hpp>
@@ -683,6 +684,10 @@ void Schedule::iterateScheduleSection(std::size_t load_start, std::size_t load_e
                                       const bool log_to_debug,
                                       WellControlTracker* well_controls)
 {
+        namespace Timing = ScheduleRerunTimings;
+        // Only reruns after actions are timed, not the initial load.
+        const bool timed = log_to_debug;
+        Timing::Scoped totalTimer(Timing::Total, timed);
         std::vector<std::pair< const DeckKeyword* , std::size_t> > rftProperties;
         std::string time_unit = this->m_static.m_unit_system.name(UnitSystem::measure::time);
         auto deck_time = [this](double seconds) { return this->m_static.m_unit_system.from_si(UnitSystem::measure::time, seconds); };
@@ -764,7 +769,9 @@ void Schedule::iterateScheduleSection(std::size_t load_start, std::size_t load_e
                                        block.location().lineno));
                 }
             }
+            Timing::Scoped copyTimer(Timing::StateCopies, timed);
             this->create_next(block);
+            copyTimer.stop();
 
             std::set<std::string> connection_order_wells{};
             std::unordered_map<std::string, double> wpimult_global_factor;
@@ -780,6 +787,7 @@ void Schedule::iterateScheduleSection(std::size_t load_start, std::size_t load_e
             // whenever either the network or GCONSUMP changes.
             std::optional<KeywordLocation> gconsump_location;
 
+            Timing::Scoped keywordTimer(Timing::Keywords, timed);
             while (true) {
                 if (keyword_index == block.size())
                     break;
@@ -862,9 +870,16 @@ void Schedule::iterateScheduleSection(std::size_t load_start, std::size_t load_e
                                     &msw_tracker);
                 keyword_index++;
             }
+            keywordTimer.stop();
 
+            Timing::Scoped icdTimer(Timing::IcdScaling, timed);
             this->updateICDScalingFactors();
+            icdTimer.stop();
+            Timing::Scoped segmentTimer(Timing::SegmentChecks, timed);
             check_compsegs_and_comptraj_consistency(welsegs_wells, compsegs_wells, comptraj_wells, this->getWells(report_step));
+            segmentTimer.stop();
+
+            Timing::Scoped networkTimer(Timing::NetworkChecks, timed);
 
             if (network_location.has_value()) {
                 const auto& state = this->snapshots[report_step];
@@ -886,8 +901,12 @@ void Schedule::iterateScheduleSection(std::size_t load_start, std::size_t load_e
                                                      location,
                                                      parseContext, errors);
             }
+            networkTimer.stop();
 
+            Timing::Scoped orderTimer(Timing::ConnectionOrder, timed);
             this->orderConnections(connection_order_wells);
+            orderTimer.stop();
+            Timing::Scoped endTimer(Timing::EndOfStep, timed);
             this->reportMswInconsistencies(msw_tracker, report_step, parseContext, errors);
             this->applyGlobalWPIMULT(wpimult_global_factor);
             this->end_report(report_step);

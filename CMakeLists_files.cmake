@@ -1252,6 +1252,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/input/eclipse/Schedule/ScheduleBlock.hpp
   opm/input/eclipse/Schedule/ScheduleDeck.hpp
   opm/input/eclipse/Schedule/ScheduleGrid.hpp
+  opm/input/eclipse/Schedule/ScheduleRerunTimings.hpp
   opm/input/eclipse/Schedule/ScheduleRestartInfo.hpp
   opm/input/eclipse/Schedule/ScheduleState.hpp
   opm/input/eclipse/Schedule/ScheduleStatic.hpp

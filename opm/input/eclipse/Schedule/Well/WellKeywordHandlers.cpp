@@ -79,6 +79,15 @@ namespace Opm {
 
 namespace {
 
+/// The metric unit system for the default BHP values, built once.  Building
+/// one per record (a map of all dimension names) took a large part of the
+/// schedule processing, which is repeated after every triggered action.
+const UnitSystem& metricUnits()
+{
+    static const UnitSystem metric = UnitSystem::newMETRIC();
+    return metric;
+}
+
 /*
   The function trim_wgname() is used to trim the leading and trailing spaces
   away from the group and well arguments given in the WELSPECS
@@ -208,8 +217,8 @@ void handleWCONHIST(HandlerContext& handlerContext)
             if (handlerContext.state().bhp_defaults.get().prod_target) {
                 default_bhp = *handlerContext.state().bhp_defaults.get().prod_target;
             } else {
-                default_bhp = UnitSystem::newMETRIC().to_si(UnitSystem::measure::pressure,
-                                                            ParserKeywords::FBHPDEF::TARGET_BHP::defaultValue);
+                default_bhp = metricUnits().to_si(UnitSystem::measure::pressure,
+                                                  ParserKeywords::FBHPDEF::TARGET_BHP::defaultValue);
             }
 
             // Injectors at a restart time will not have any WellProductionProperties with the
@@ -294,8 +303,8 @@ void handleWCONINJE(HandlerContext& handlerContext)
                 default_bhp_limit = usys.from_si(UnitSystem::measure::pressure,
                                                  *handlerContext.state().bhp_defaults.get().inj_limit);
             } else {
-                default_bhp_limit = UnitSystem::newMETRIC().to_si(UnitSystem::measure::pressure,
-                                                                  ParserKeywords::WCONINJE::BHP::defaultValue.get<double>());
+                default_bhp_limit = metricUnits().to_si(UnitSystem::measure::pressure,
+                                                        ParserKeywords::WCONINJE::BHP::defaultValue.get<double>());
                 default_bhp_limit = usys.from_si(UnitSystem::measure::pressure,
                                                  default_bhp_limit);
             }
@@ -383,8 +392,8 @@ void handleWCONINJH(HandlerContext& handlerContext)
             if (handlerContext.state().bhp_defaults.get().inj_limit) {
                 default_bhp_limit = *handlerContext.state().bhp_defaults.get().inj_limit;
             } else {
-                default_bhp_limit = UnitSystem::newMETRIC().to_si(UnitSystem::measure::pressure,
-                                                                  6891.2);
+                default_bhp_limit = metricUnits().to_si(UnitSystem::measure::pressure,
+                                                        6891.2);
             }
 
             const auto& vfp_table_item = record.getItem<Kw::VFP_TABLE>();
@@ -530,8 +539,8 @@ void handleWCONPROD(HandlerContext& handlerContext)
             if (handlerContext.state().bhp_defaults.get().prod_target) {
                 default_bhp_target = *handlerContext.state().bhp_defaults.get().prod_target;
             } else {
-                default_bhp_target = UnitSystem::newMETRIC().to_si(UnitSystem::measure::pressure,
-                                                                   ParserKeywords::WCONPROD::BHP::defaultValue.get<double>());
+                default_bhp_target = metricUnits().to_si(UnitSystem::measure::pressure,
+                                                         ParserKeywords::WCONPROD::BHP::defaultValue.get<double>());
             }
 
             const auto& phases = handlerContext.static_schedule().m_runspec.phases();

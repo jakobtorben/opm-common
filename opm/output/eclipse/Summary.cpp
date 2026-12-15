@@ -4791,6 +4791,7 @@ namespace Evaluator {
             : node_      (std::move(node))
             , fcn_       (std::move(fcn))
             , use_number_(useNumber(node_.category))
+            , need_wells_(need_wells(node_))
             , state_     (use_number_ && (node_.number <= 0)
                           ? State::Deferred : State::Complete)
         {}
@@ -4805,7 +4806,7 @@ namespace Evaluator {
                 return;
             }
 
-            const auto wells = need_wells(this->node_)
+            const auto wells = this->need_wells_
                 ? find_wells(input.sched, this->node_,
                              static_cast<int>(sim_step), input.reg)
                 : std::vector<const Opm::Well*>{};
@@ -4869,6 +4870,7 @@ namespace Evaluator {
         Opm::EclIO::SummaryNode node_;
         ofun                    fcn_;
         bool                    use_number_;
+        bool                    need_wells_;
         State                   state_;
 
         std::string group_name() const

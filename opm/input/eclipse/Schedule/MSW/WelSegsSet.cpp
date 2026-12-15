@@ -19,9 +19,6 @@
 
 #include "WelSegsSet.hpp"
 
-#include <opm/input/eclipse/Schedule/Well/Well.hpp>
-#include <opm/input/eclipse/Schedule/Well/WellConnections.hpp>
-
 #include <algorithm>
 #include <iterator>
 
@@ -35,7 +32,7 @@ void WelSegsSet::insert(const std::string& well_name,
 
 std::vector<WelSegsSet::Entry>
 WelSegsSet::difference(const std::set<std::string>& compsegs,
-                       const std::vector<Well>& wells) const
+                       const std::function<bool(const std::string&)>& withoutConnections) const
 {
     std::vector<Entry> difference;
     difference.reserve(entries_.size());
@@ -45,16 +42,8 @@ WelSegsSet::difference(const std::set<std::string>& compsegs,
                         PairComp());
 
     // Ignore wells without connections
-    const auto empty_conn = [&wells](const Entry &x) {
-        return std::ranges::any_of(wells,
-                                   [wname = x.first](const Well& well)
-                                   {
-                                       return (well.name() == wname)
-                                            && well.getConnections().empty();
-                                   });
-    };
-
-    std::erase_if(difference, empty_conn);
+    std::erase_if(difference, [&withoutConnections](const Entry& x)
+                              { return withoutConnections(x.first); });
     return difference;
 }
 

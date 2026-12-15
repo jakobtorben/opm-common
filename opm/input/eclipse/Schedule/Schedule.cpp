@@ -654,12 +654,20 @@ void report_welsegs_error(const std::vector<Opm::WelSegsSet::Entry>& segments,
 void check_compsegs_and_comptraj_consistency(const Opm::WelSegsSet& welsegs,
                                              const std::set<std::string>& compsegs,
                                              const std::set<std::string>& comptraj,
-                                             const std::vector<::Opm::Well>& wells)
+                                             const Opm::ScheduleState& state)
 {
     std::set<std::string> compsegs_comptraj_union = compsegs;
     std::ranges::set_union(compsegs, comptraj,
                            std::inserter(compsegs_comptraj_union, compsegs_comptraj_union.begin()));
-    const auto difference = welsegs.difference(compsegs_comptraj_union, wells);
+    // Looks up only the wells it reports instead of copying all wells of
+    // the report step (this check runs for every report step, also when the
+    // schedule is rerun after an action).
+    const auto withoutConnections = [&state](const std::string& wname)
+    {
+        return state.well_order().has(wname)
+            && state.wells(wname).getConnections().empty();
+    };
+    const auto difference = welsegs.difference(compsegs_comptraj_union, withoutConnections);
     report_welsegs_error(
         difference, "Missing COMPSEGS or COMPTRAJ keyword for the following multisegment {}."
     );
@@ -876,7 +884,7 @@ void Schedule::iterateScheduleSection(std::size_t load_start, std::size_t load_e
             this->updateICDScalingFactors();
             icdTimer.stop();
             Timing::Scoped segmentTimer(Timing::SegmentChecks, timed);
-            check_compsegs_and_comptraj_consistency(welsegs_wells, compsegs_wells, comptraj_wells, this->getWells(report_step));
+            check_compsegs_and_comptraj_consistency(welsegs_wells, compsegs_wells, comptraj_wells, this->snapshots[report_step]);
             segmentTimer.stop();
 
             Timing::Scoped networkTimer(Timing::NetworkChecks, timed);

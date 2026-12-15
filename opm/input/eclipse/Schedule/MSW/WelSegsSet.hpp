@@ -21,14 +21,13 @@
 
 #include <opm/common/OpmLog/KeywordLocation.hpp>
 
+#include <functional>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace Opm {
-
-class Well;
 
 class WelSegsSet
 {
@@ -38,8 +37,10 @@ public:
     void insert(const std::string& well_name,
                 const KeywordLocation& location);
 
+    /// Wells with WELSEGS but not in \p compsegs, except those for which
+    /// \p withoutConnections is true (wells without connections).
     std::vector<Entry> difference(const std::set<std::string>& compsegs,
-                                  const std::vector<Well>& wells) const;
+                                  const std::function<bool(const std::string&)>& withoutConnections) const;
     std::vector<Entry> intersection(const std::set<std::string>& compsegs,
                                     const std::set<std::string>& comptraj) const;
 

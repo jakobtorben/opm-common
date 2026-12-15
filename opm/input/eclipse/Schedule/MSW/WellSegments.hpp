@@ -162,6 +162,10 @@ namespace Opm {
 
         bool updateICDScalingFactors(const WellConnections& connections);
 
+        /// Whether updateICDScalingFactors() would change any scaling
+        /// factor, without changing the segments.
+        bool icdScalingFactorsChanged(const WellConnections& connections) const;
+
         template<class Serializer>
         void serializeOp(Serializer& serializer)
         {

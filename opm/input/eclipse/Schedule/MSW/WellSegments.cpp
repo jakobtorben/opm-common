@@ -49,6 +49,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -763,6 +764,42 @@ namespace Opm {
             }
         }
         return update;
+    }
+
+    bool WellSegments::icdScalingFactorsChanged(const WellConnections& connections) const
+    {
+        // Perforated lengths of the ICD segments in one pass over the
+        // connections (WellConnections::segment_perf_length() passes over
+        // all connections for each segment).  Same summation order.
+        auto perf_length = std::unordered_map<int, double>{};
+        for (const auto& segment : this->m_segments) {
+            if (segment.isSpiralICD() || segment.isAICD()) {
+                perf_length.emplace(segment.segmentNumber(), 0.0);
+            }
+        }
+        if (perf_length.empty()) {
+            return false;
+        }
+        for (const auto& conn : connections) {
+            if (auto it = perf_length.find(conn.segment()); it != perf_length.end()) {
+                const auto& [start_seg, end_seg] = *conn.perf_range();
+                it->second += end_seg - start_seg;
+            }
+        }
+
+        for (const auto& segment : this->m_segments) {
+            if (segment.isSpiralICD() || segment.isAICD()) {
+                const int segment_number = segment.segmentNumber();
+                const auto outlet_segment = this->getFromSegmentNumber(segment_number).outletSegment();
+                const auto outlet_segment_length = this->segmentLength(outlet_segment);
+                const auto completion_length = perf_length.at(segment_number);
+                auto updated = segment;
+                if (updated.updateICDScalingFactor(outlet_segment_length, completion_length)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     std::set<int> WellSegments::branches() const {

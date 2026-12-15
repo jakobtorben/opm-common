@@ -1096,6 +1096,10 @@ void Schedule::iterateScheduleSection(std::size_t load_start, std::size_t load_e
         for (const auto& well_pair : sched_state.wells) {
             auto& well = well_pair.second;
             if ( !well->isMultiSegment() ) { continue; }
+            // Copy the well and its segments only if a factor changes: this
+            // runs for every report step, also when the schedule is rerun
+            // after an action.
+            if (!well->getSegments().icdScalingFactorsChanged(well->getConnections())) { continue; }
 
             auto new_well = *well;
             if (new_well.updateICDFlowScalingFactors()) {

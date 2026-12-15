@@ -400,6 +400,13 @@ namespace Opm {
                                     const Action::Result::MatchingEntities& matches,
                                     const std::unordered_map<std::string, float>& wellpi,
                                     const bool iterateSchedule);
+
+        /// Rebuild the report steps after \p reportStep from its current
+        /// state, as applyAction() does when \p iterateSchedule is true.
+        /// Lets a caller apply several actions at the same report step with
+        /// iterateSchedule false and rebuild the later report steps once.
+        void iterateAfterActions(std::size_t reportStep,
+                                 const std::unordered_map<std::string, double>& wellpi);
         /*
           The runPyAction() will run the Python script in a PYACTION keyword. In
           the case of Schedule updates the recommended way of doing that from

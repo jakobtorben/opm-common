@@ -2350,17 +2350,38 @@ File {} line {}.)", pattern, location.keyword, location.filename, location.linen
             }
         }
 
-        if (reportStep < this->m_sched_deck.size() - 1 && iterateSchedule) {
-            const auto keepKeywords = true;
-            const auto log_to_debug = true;
-            this->iterateScheduleSection(reportStep + 1, this->m_sched_deck.size(),
-                                         parseContext, errors, grid, &target_wellpi,
-                                         prefix, keepKeywords, log_to_debug);
+        if (iterateSchedule) {
+            this->iterateAfterActions(reportStep, target_wellpi);
         }
 
         OpmLog::debug("\\----------------------------------------------------------------------");
 
         return sim_update;
+    }
+
+    void Schedule::iterateAfterActions(const std::size_t reportStep,
+                                       const std::unordered_map<std::string, double>& target_wellpi)
+    {
+        if (reportStep >= this->m_sched_deck.size() - 1) {
+            return;
+        }
+
+        const std::string prefix = "| ";
+        ParseContext parseContext;
+        // Ignore invalid keyword combinations in actions, since these decks are typically incomplete
+        parseContext.update(ParseContext::PARSE_INVALID_KEYWORD_COMBINATION, InputErrorAction::IGNORE);
+        if (this->m_treat_critical_as_non_critical) { // Continue with invalid names if parsing strictness is set to low
+            parseContext.update(ParseContext::SCHEDULE_INVALID_NAME, InputErrorAction::WARN);
+        }
+
+        ErrorGuard errors;
+        ScheduleGrid grid(this->completed_cells, this->completed_cells_lgr, this->completed_cells_lgr_map);
+
+        const auto keepKeywords = true;
+        const auto log_to_debug = true;
+        this->iterateScheduleSection(reportStep + 1, this->m_sched_deck.size(),
+                                     parseContext, errors, grid, &target_wellpi,
+                                     prefix, keepKeywords, log_to_debug);
     }
 
     SimulatorUpdate

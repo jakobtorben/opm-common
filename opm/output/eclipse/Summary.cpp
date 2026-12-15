@@ -699,6 +699,13 @@ struct quantity {
 
 
 /*
+ * Efficiency factors of the wells that contribute to a group, field or region
+ * vector, keyed by well name.  A hash map since these vectors look up the
+ * factor of each of their wells.
+ */
+using EffFactors = std::unordered_map<std::string, double>;
+
+/*
  * All functions must have the same parameters, so they're gathered in a struct
  * and functions use whatever information they care about.
  *
@@ -721,7 +728,7 @@ struct fn_args
     const Opm::out::RegionCache& regionCache;
     const Opm::EclipseGrid& grid;
     const Opm::Schedule& schedule;
-    const std::vector<std::pair<std::string, double>> eff_factors{};
+    const EffFactors eff_factors{};
     const Opm::Inplace* initial_inplace{nullptr};
     const Opm::Inplace& inplace;
     const Opm::UnitSystem& unit_system;
@@ -849,11 +856,9 @@ template <>
     return measure::rate;
 }
 
-double efac( const std::vector<std::pair<std::string,double>>& eff_factors, const std::string& name)
+double efac(const EffFactors& eff_factors, const std::string& name)
 {
-    const auto it = std::ranges::find_if(eff_factors,
-                                         [&name](const auto& elem)
-                                         { return elem.first == name; });
+    const auto it = eff_factors.find(name);
 
     return (it != eff_factors.end()) ? it->second : 1.0;
 }
@@ -4669,10 +4674,7 @@ void updateValue(const Opm::EclIO::SummaryNode& node, const double value, Opm::S
  */
 struct EfficiencyFactor
 {
-    using Factor  = std::pair<std::string, double>;
-    using FacColl = std::vector<Factor>;
-
-    FacColl factors{};
+    EffFactors factors{};
 
     void setFactors(const Opm::EclIO::SummaryNode&       node,
                     const Opm::Schedule&                 schedule,
@@ -4697,6 +4699,7 @@ void EfficiencyFactor::setFactors(const Opm::EclIO::SummaryNode&       node,
     if (!is_field && !is_group && !is_region && is_rate)
         return;
 
+    this->factors.reserve(schedule_wells.size());
     for (const auto* well : schedule_wells) {
         if (!well->hasBeenDefined(sim_step))
             continue;
@@ -4724,7 +4727,7 @@ void EfficiencyFactor::setFactors(const Opm::EclIO::SummaryNode&       node,
                 group_ptr = nullptr;
         }
 
-        this->factors.emplace_back(well->name(), eff_factor);
+        this->factors.emplace(well->name(), eff_factor);
     }
 }
 

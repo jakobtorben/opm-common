@@ -748,6 +748,7 @@ void Schedule::iterateScheduleSection(std::size_t load_start, std::size_t load_e
         std::set<std::string> comptraj_wells;
         WelSegsSet welsegs_wells;
         MswTracker msw_tracker;
+        UpToDateIcdWells icd_up_to_date;
 
         const auto matches = Action::Result { false }.matches();
 
@@ -881,7 +882,7 @@ void Schedule::iterateScheduleSection(std::size_t load_start, std::size_t load_e
             keywordTimer.stop();
 
             Timing::Scoped icdTimer(Timing::IcdScaling, timed);
-            this->updateICDScalingFactors();
+            this->updateICDScalingFactors(icd_up_to_date);
             icdTimer.stop();
             Timing::Scoped segmentTimer(Timing::SegmentChecks, timed);
             check_compsegs_and_comptraj_consistency(welsegs_wells, compsegs_wells, comptraj_wells, this->snapshots[report_step]);
@@ -1089,19 +1090,38 @@ void Schedule::iterateScheduleSection(std::size_t load_start, std::size_t load_e
         }
     }
 
-    void Schedule::updateICDScalingFactors() {
+    void Schedule::updateICDScalingFactors(UpToDateIcdWells& upToDate) {
         // updating the scaling factors for all SICD and AICD segments in multisegment wells
+        //
+        // The factors depend only on the segments and the connections of
+        // the well.  The report steps share these objects until a keyword
+        // replaces them, and nothing changes them in place except the
+        // connection factors (WELPI), which the ICD factors do not use.  A
+        // well with the segments and connections of a well found up to date
+        // at an earlier report step is therefore up to date too.
+        const auto inputs = [](const Well& well) {
+            return std::pair {
+                reinterpret_cast<std::uintptr_t>(&well.getSegments()),
+                reinterpret_cast<std::uintptr_t>(&well.getConnections())
+            };
+        };
         auto& sched_state = this->snapshots.back();
         auto updated_wells = std::vector<Well>{};
         for (const auto& well_pair : sched_state.wells) {
-            auto& well = well_pair.second;
-            if ( !well->isMultiSegment() ) { continue; }
+            const Well& well = *well_pair.second;
+            if ( !well.isMultiSegment() ) { continue; }
+            const auto wellInputs = inputs(well);
+            if (upToDate.inputs.count(wellInputs) > 0) { continue; }
             // Copy the well and its segments only if a factor changes: this
             // runs for every report step, also when the schedule is rerun
             // after an action.
-            if (!well->getSegments().icdScalingFactorsChanged(well->getConnections())) { continue; }
+            if (!well.getSegments().icdScalingFactorsChanged(well.getConnections())) {
+                upToDate.wells.push_back(well);
+                upToDate.inputs.insert(wellInputs);
+                continue;
+            }
 
-            auto new_well = *well;
+            auto new_well = well;
             if (new_well.updateICDFlowScalingFactors()) {
                 updated_wells.push_back(std::move(new_well));
             }

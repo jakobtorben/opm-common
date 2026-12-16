@@ -683,7 +683,17 @@ namespace Opm {
                                            bool allowEmpty = false);
         static std::string formatDate(const time_point& t);
         void applyGlobalWPIMULT( const std::unordered_map<std::string, double>& wpimult_global_factor);
-        void updateICDScalingFactors();
+        /// Multisegment wells whose ICD scaling factors were found up to
+        /// date at the report steps loaded so far: copies of the wells,
+        /// which keep their segments and connections alive, and the
+        /// addresses of these objects.
+        struct UpToDateIcdWells
+        {
+            std::vector<Well> wells{};
+            std::set<std::pair<std::uintptr_t, std::uintptr_t>> inputs{};
+        };
+
+        void updateICDScalingFactors(UpToDateIcdWells& upToDate);
 
         bool must_write_rst_file(std::size_t report_step) const;
 

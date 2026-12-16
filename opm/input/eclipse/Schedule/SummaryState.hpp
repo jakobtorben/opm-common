@@ -24,6 +24,7 @@
 #include <opm/io/eclipse/SummaryNode.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <iosfwd>
 #include <optional>
 #include <set>
@@ -114,6 +115,52 @@ public:
     void update_segment_var(const std::string& well, const std::string& var, std::size_t segment, double value);
     void update_region_var(const std::string& regSet, const std::string& var, std::size_t region, double value);
 
+    /// The stored values of one variable, for repeated updates without
+    /// looking them up: the entry of the general key and, for well, group,
+    /// connection, segment and region variables, the entry of the variable's
+    /// own map.  A slot made by the *_slot() functions creates the entries
+    /// as the corresponding update_*() function does.  It is valid for the
+    /// SummaryState that made it until that state's structure changes
+    /// (erase, append, copy, assignment or deserialisation).
+    struct UpdateSlot
+    {
+        const SummaryState* owner{nullptr};
+        std::uint64_t generation{0};
+        double* value{nullptr};
+        double* typed{nullptr};
+        bool total{false};
+    };
+
+    bool slot_valid(const UpdateSlot& slot) const
+    {
+        return (slot.owner == this) && (slot.generation == this->generation_.value);
+    }
+
+    UpdateSlot key_slot(const std::string& key);
+    UpdateSlot well_var_slot(const std::string& well, const std::string& var);
+    UpdateSlot group_var_slot(const std::string& group, const std::string& var, EclIO::SummaryNode::Type type);
+    UpdateSlot conn_var_slot(const std::string& well, const std::string& var, EclIO::SummaryNode::Type type, std::size_t global_index);
+    UpdateSlot segment_var_slot(const std::string& well, const std::string& var, std::size_t segment);
+    UpdateSlot region_var_slot(const std::string& regSet, const std::string& var, std::size_t region);
+
+    /// Update the values of a slot as the update_*() function of its
+    /// variable does: accumulate a total, otherwise assign.
+    static void update_slot(const UpdateSlot& slot, const double value)
+    {
+        if (slot.total) {
+            *slot.value += value;
+            if (slot.typed != nullptr) {
+                *slot.typed += value;
+            }
+        }
+        else if (slot.typed != nullptr) {
+            *slot.value = *slot.typed = value;
+        }
+        else {
+            *slot.value = value;
+        }
+    }
+
     double get(const std::string&) const;
     double get(const std::string&, double) const;
     double get_elapsed() const;
@@ -145,6 +192,7 @@ public:
     template<class Serializer>
     void serializeOp(Serializer& serializer)
     {
+        this->generation_.renew();
         serializer(sim_start);
         serializer(this->udq_undefined);
         serializer(elapsed);
@@ -193,6 +241,25 @@ private:
     // Reusable buffer for the keys of the update functions, to avoid an
     // allocation per update.
     mutable std::string key_buffer_;
+
+    // Identifies the structure of the maps for UpdateSlot: a new number,
+    // unique in the process, whenever entries may have been removed or the
+    // maps replaced.  Copies and assignments get a new number as well.
+    struct Generation
+    {
+        static std::uint64_t next();
+
+        std::uint64_t value{next()};
+
+        Generation() = default;
+        Generation(const Generation&) : value(next()) {}
+        Generation(Generation&&) noexcept : value(next()) {}
+        Generation& operator=(const Generation&) { this->value = next(); return *this; }
+        Generation& operator=(Generation&&) noexcept { this->value = next(); return *this; }
+        void renew() { this->value = next(); }
+    };
+
+    Generation generation_{};
 };
 
 std::ostream& operator<<(std::ostream& stream, const SummaryState& st);

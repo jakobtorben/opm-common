@@ -4709,6 +4709,46 @@ void updateValue(const Opm::EclIO::SummaryNode& node, const double value, Opm::S
     }
 }
 
+Opm::SummaryState::UpdateSlot
+makeUpdateSlot(const Opm::EclIO::SummaryNode& node, Opm::SummaryState& st)
+{
+    using Cat = Opm::EclIO::SummaryNode::Category;
+
+    switch (node.category) {
+    case Cat::Well:
+        return st.well_var_slot(node.wgname, node.keyword);
+
+    case Cat::Group:
+    case Cat::Node:
+        return st.group_var_slot(node.wgname, node.keyword, node.type);
+
+    case Cat::Connection:
+        return st.conn_var_slot(node.wgname, node.keyword, node.type, node.number);
+
+    case Cat::Segment:
+        return st.segment_var_slot(node.wgname, node.keyword, node.number);
+
+    case Cat::Region:
+        return st.region_var_slot(node.fip_region.value_or("FIPNUM"),
+                                  node.keyword.substr(0, 5),
+                                  node.number);
+
+    default:
+        return st.key_slot(node.unique_key());
+    }
+}
+
+/// As updateValue() above, through the stored values of the node in
+/// \p slot, which is made again when it is not valid for \p st.
+void updateValue(const Opm::EclIO::SummaryNode& node, const double value,
+                 Opm::SummaryState& st, Opm::SummaryState::UpdateSlot& slot)
+{
+    if (! st.slot_valid(slot)) {
+        slot = makeUpdateSlot(node, st);
+    }
+    Opm::SummaryState::update_slot(slot, value);
+}
+
 /*
  * The well efficiency factor will not impact the well rate itself, but is
  * rather applied for accumulated values.The WEFAC can be considered to shut
@@ -4824,6 +4864,11 @@ namespace Evaluator {
                             const InputData&        input,
                             const SimulatorResults& simRes,
                             Opm::SummaryState&      st) const = 0;
+
+    protected:
+        // Stored values of the evaluator's node in the summary state; the
+        // evaluators run one after the other.
+        mutable Opm::SummaryState::UpdateSlot slot_{};
     };
 
     bool useNumber(Opm::EclIO::SummaryNode::Category cat)
@@ -4922,7 +4967,7 @@ namespace Evaluator {
             const auto  prm  = this->fcn_(args);
             laps.lap(Timing::Functions);
 
-            updateValue(this->node_, usys.from_si(prm.unit, prm.value), st);
+            updateValue(this->node_, usys.from_si(prm.unit, prm.value), st, this->slot_);
             laps.lap(Timing::StateUpdates);
             laps.finish(timingCategory(this->node_.category));
         }
@@ -5081,7 +5126,7 @@ namespace Evaluator {
             const auto& usys = input.es.getUnits();
             const auto  prm  = this->fcn_(args);
 
-            updateValue(this->node_, usys.from_si(prm.unit, prm.value), st);
+            updateValue(this->node_, usys.from_si(prm.unit, prm.value), st, this->slot_);
         }
 
     private:
@@ -5110,7 +5155,7 @@ namespace Evaluator {
             }
 
             const auto& usys = input.es.getUnits();
-            updateValue(this->node_, usys.from_si(this->m_, xPos->second), st);
+            updateValue(this->node_, usys.from_si(this->m_, xPos->second), st, this->slot_);
         }
 
     private:
@@ -5171,7 +5216,7 @@ namespace Evaluator {
             }
 
             const auto& usys = input.es.getUnits();
-            updateValue(this->node_, usys.from_si(this->m_, xPos->second), st);
+            updateValue(this->node_, usys.from_si(this->m_, xPos->second), st, this->slot_);
         }
 
     private:
@@ -5200,7 +5245,7 @@ namespace Evaluator {
             }
 
             const auto& usys = input.es.getUnits();
-            updateValue(this->node_, usys.from_si(this->m_, xPos->second.get(this->node_.keyword)), st);
+            updateValue(this->node_, usys.from_si(this->m_, xPos->second.get(this->node_.keyword)), st, this->slot_);
         }
     private:
         Opm::EclIO::SummaryNode  node_;
@@ -5243,7 +5288,7 @@ namespace Evaluator {
             const auto  val  = xPos->second[ix];
             const auto& usys = input.es.getUnits();
 
-            updateValue(this->node_, usys.from_si(this->m_, val), st);
+            updateValue(this->node_, usys.from_si(this->m_, val), st, this->slot_);
         }
 
     private:
@@ -5293,7 +5338,7 @@ namespace Evaluator {
             const auto& usys = input.es.getUnits();
             const auto  val  = this->getValue(flow->first, flow->second, stepSize);
 
-            updateValue(this->node_, usys.from_si(this->m_, val), st);
+            updateValue(this->node_, usys.from_si(this->m_, val), st, this->slot_);
         }
 
     private:
@@ -5471,7 +5516,7 @@ namespace Evaluator {
             const auto  val  = xPos->second;
             const auto& usys = input.es.getUnits();
 
-            updateValue(this->node_, usys.from_si(this->m_, val), st);
+            updateValue(this->node_, usys.from_si(this->m_, val), st, this->slot_);
         }
 
     private:

@@ -17,6 +17,7 @@
   along with OPM.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <atomic>
 #include <opm/input/eclipse/Schedule/SummaryState.hpp>
 
 
@@ -317,7 +318,14 @@ namespace Opm
         this->values.insert_or_assign(key, value);
     }
 
+    std::uint64_t SummaryState::Generation::next()
+    {
+        static std::atomic<std::uint64_t> counter{0};
+        return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
     bool SummaryState::erase(const std::string& key) {
+        this->generation_.renew();
         return (this->values.erase(key) > 0);
     }
 
@@ -429,37 +437,86 @@ namespace Opm
         return regSetPos->second.find(region) != regSetPos->second.end();
     }
 
-    void SummaryState::update(const std::string& key, double value)
+    SummaryState::UpdateSlot SummaryState::key_slot(const std::string& key)
     {
         auto& val_ref = this->values[key];
+        return { this, this->generation_.value, &val_ref, nullptr, is_total(key) };
+    }
 
-        if (is_total(key)) {
-            val_ref += value;
+    SummaryState::UpdateSlot SummaryState::well_var_slot(const std::string& well,
+                                                         const std::string& var)
+    {
+        auto& val_ref  = this->values[make_key(this->key_buffer_, var, well)];
+        auto& wval_ref = this->well_values[var][well];
+
+        if (this->m_wells.count(well) == 0) {
+            this->m_wells.insert(well);
+            this->well_names.reset();
         }
-        else {
-            val_ref = value;
+
+        return { this, this->generation_.value, &val_ref, &wval_ref, is_total(var) };
+    }
+
+    SummaryState::UpdateSlot SummaryState::group_var_slot(const std::string& group,
+                                                          const std::string& var,
+                                                          const SummaryConfigNode::Type type)
+    {
+        auto& val_ref  = this->values[make_key(this->key_buffer_, var, group)];
+        auto& gval_ref = this->group_values[var][group];
+
+        if (this->m_groups.count(group) == 0) {
+            this->m_groups.insert(group);
+            this->group_names.reset();
         }
+
+        return { this, this->generation_.value, &val_ref, &gval_ref,
+                 type == SummaryConfigNode::Type::Total };
+    }
+
+    SummaryState::UpdateSlot SummaryState::conn_var_slot(const std::string& well,
+                                                         const std::string& var,
+                                                         const SummaryConfigNode::Type type,
+                                                         const std::size_t  global_index)
+    {
+        auto& val_ref  = this->values[make_key(this->key_buffer_, var, well, global_index)];
+        auto& cval_ref = this->conn_values[var][well][global_index];
+
+        return { this, this->generation_.value, &val_ref, &cval_ref,
+                 type == SummaryConfigNode::Type::Total };
+    }
+
+    SummaryState::UpdateSlot SummaryState::segment_var_slot(const std::string& well,
+                                                            const std::string& var,
+                                                            const std::size_t  segment)
+    {
+        auto& val_ref  = this->values[make_key(this->key_buffer_, var, well, segment)];
+        auto& sval_ref = this->segment_values[var][well][segment];
+
+        return { this, this->generation_.value, &val_ref, &sval_ref, is_total(var) };
+    }
+
+    SummaryState::UpdateSlot SummaryState::region_var_slot(const std::string& regSet,
+                                                           const std::string& var,
+                                                           const std::size_t  region)
+    {
+        const auto regKw = EclIO::SummaryNode::normalise_region_keyword(var);
+
+        auto& val_ref  = this->values[region_key(regKw, regSet, region)];
+        auto& rval_ref = this->region_values[regKw][normalise_region_set_name(regSet)][region];
+
+        return { this, this->generation_.value, &val_ref, &rval_ref, is_total(regKw) };
+    }
+
+    void SummaryState::update(const std::string& key, double value)
+    {
+        update_slot(this->key_slot(key), value);
     }
 
     void SummaryState::update_well_var(const std::string& well,
                                        const std::string& var,
                                        const double       value)
     {
-        auto& val_ref  = this->values[make_key(this->key_buffer_, var, well)];
-        auto& wval_ref = this->well_values[var][well];
-
-        if (is_total(var)) {
-            val_ref  += value;
-            wval_ref += value;
-        }
-        else {
-            val_ref = wval_ref = value;
-        }
-
-        if (this->m_wells.count(well) == 0) {
-            this->m_wells.insert(well);
-            this->well_names.reset();
-        }
+        update_slot(this->well_var_slot(well, var), value);
     }
 
     void SummaryState::update_group_var(const std::string& group,
@@ -474,21 +531,7 @@ namespace Opm
                                         const SummaryConfigNode::Type type,
                                         const double       value)
     {
-        auto& val_ref  = this->values[make_key(this->key_buffer_, var, group)];
-        auto& gval_ref = this->group_values[var][group];
-
-        if (type == SummaryConfigNode::Type::Total) {
-            val_ref  += value;
-            gval_ref += value;
-        }
-        else {
-            val_ref = gval_ref = value;
-        }
-
-        if (this->m_groups.count(group) == 0) {
-            this->m_groups.insert(group);
-            this->group_names.reset();
-        }
+        update_slot(this->group_var_slot(group, var, type), value);
     }
 
     void SummaryState::update_elapsed(double delta)
@@ -540,16 +583,7 @@ namespace Opm
                                        const std::size_t  global_index,
                                        const double       value)
     {
-        auto& val_ref  = this->values[make_key(this->key_buffer_, var, well, global_index)];
-        auto& cval_ref = this->conn_values[var][well][global_index];
-
-        if (type == SummaryConfigNode::Type::Total) {
-            val_ref  += value;
-            cval_ref += value;
-        }
-        else {
-            val_ref = cval_ref = value;
-        }
+        update_slot(this->conn_var_slot(well, var, type, global_index), value);
     }
 
     void SummaryState::update_segment_var(const std::string& well,
@@ -557,16 +591,7 @@ namespace Opm
                                           const std::size_t  segment,
                                           const double       value)
     {
-        auto& val_ref  = this->values[make_key(this->key_buffer_, var, well, segment)];
-        auto& sval_ref = this->segment_values[var][well][segment];
-
-        if (is_total(var)) {
-            val_ref  += value;
-            sval_ref += value;
-        }
-        else {
-            val_ref = sval_ref = value;
-        }
+        update_slot(this->segment_var_slot(well, var, segment), value);
     }
 
     void SummaryState::update_region_var(const std::string& regSet,
@@ -574,18 +599,7 @@ namespace Opm
                                          const std::size_t  region,
                                          const double       value)
     {
-        const auto regKw = EclIO::SummaryNode::normalise_region_keyword(var);
-
-        auto& val_ref  = this->values[region_key(regKw, regSet, region)];
-        auto& rval_ref = this->region_values[regKw][normalise_region_set_name(regSet)][region];
-
-        if (is_total(regKw)) {
-            val_ref  += value;
-            rval_ref += value;
-        }
-        else {
-            val_ref = rval_ref = value;
-        }
+        update_slot(this->region_var_slot(regSet, var, region), value);
     }
 
     double SummaryState::get(const std::string& key) const
@@ -927,6 +941,7 @@ namespace Opm
 
     void SummaryState::append(const SummaryState& buffer)
     {
+        this->generation_.renew();
         this->sim_start = buffer.sim_start;
         this->elapsed = buffer.elapsed;
         this->values = buffer.values;

@@ -80,6 +80,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cctype>
 #include <chrono>
@@ -94,6 +95,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <queue>
@@ -107,6 +109,10 @@
 #include <vector>
 
 #include <fmt/format.h>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 template <>
 struct fmt::formatter<Opm::EclIO::SummaryNode::Category> : fmt::formatter<string_view>
@@ -778,30 +784,83 @@ public:
     void clear()
     {
         this->index_.clear();
+        this->frozen_ = false;
+    }
+
+    /// Index the connections of all wells with more than maxSearchSize
+    /// connections, and only read the index in find() until thaw(), so
+    /// that find() can be called from several threads at a time.
+    void freeze(const Opm::data::Wells& wells)
+    {
+        auto pending = std::vector<std::pair<const std::vector<Opm::data::Connection>*, Index*>>{};
+        for (const auto& well : wells) {
+            const auto& connections = well.second.connections;
+            if (connections.size() > maxSearchSize) {
+                auto [pos, inserted] = this->index_.try_emplace(&connections);
+                if (inserted) {
+                    pending.emplace_back(&connections, &pos->second);
+                }
+            }
+        }
+
+        [[maybe_unused]] const auto count = static_cast<std::ptrdiff_t>(pending.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if(count > 1)
+#endif
+        for (std::ptrdiff_t i = 0; i < count; ++i) {
+            build(*pending[i].first, *pending[i].second);
+        }
+
+        this->frozen_ = true;
+    }
+
+    void thaw()
+    {
+        this->frozen_ = false;
     }
 
     std::vector<Opm::data::Connection>::const_iterator
     find(const std::vector<Opm::data::Connection>& connections,
          const std::size_t                         global_index)
     {
-        auto [pos, inserted] = this->index_.try_emplace(&connections);
-        auto& index = pos->second;
-        if (inserted) {
-            index.reserve(connections.size());
-            for (std::size_t i = 0; i < connections.size(); ++i) {
-                index.try_emplace(connections[i].index, i);
+        const Index* index = nullptr;
+        if (this->frozen_) {
+            const auto pos = this->index_.find(&connections);
+            if (pos == this->index_.end()) {
+                // Not indexed by freeze(): the first match, as in the index.
+                return std::ranges::find_if(connections,
+                                            [global_index](const Opm::data::Connection& c)
+                                            { return c.index == global_index; });
             }
+            index = &pos->second;
+        }
+        else {
+            auto [pos, inserted] = this->index_.try_emplace(&connections);
+            if (inserted) {
+                build(connections, pos->second);
+            }
+            index = &pos->second;
         }
 
-        const auto it = index.find(global_index);
-        return (it != index.end())
+        const auto it = index->find(global_index);
+        return (it != index->end())
             ? connections.begin() + it->second
             : connections.end();
     }
 
 private:
-    std::unordered_map<const std::vector<Opm::data::Connection>*,
-                       std::unordered_map<std::size_t, std::size_t>> index_{};
+    using Index = std::unordered_map<std::size_t, std::size_t>;
+
+    std::unordered_map<const std::vector<Opm::data::Connection>*, Index> index_{};
+    bool frozen_{false};
+
+    static void build(const std::vector<Opm::data::Connection>& connections, Index& index)
+    {
+        index.reserve(connections.size());
+        for (std::size_t i = 0; i < connections.size(); ++i) {
+            index.try_emplace(connections[i].index, i);
+        }
+    }
 };
 
 /*
@@ -4888,14 +4947,19 @@ namespace Evaluator {
     class EvalCache
     {
     public:
+        /// The contents are made by ensureWells() and ensureFactors(),
+        /// once per evaluation, also when the vectors are evaluated on
+        /// several threads.
         struct Wells
         {
-            std::uint64_t wells_evaluation{0};
+            std::atomic<std::uint64_t> wells_evaluation{0};
             std::vector<const Opm::Well*> wells{};
 
             // For rates and for totals.
-            std::array<std::uint64_t, 2> factors_evaluation{};
+            std::array<std::atomic<std::uint64_t>, 2> factors_evaluation{};
             std::array<EffFactors, 2> factors{};
+
+            std::mutex mutex{};
         };
 
         /// Start an evaluation: the data of the previous one are not used.
@@ -4927,6 +4991,36 @@ namespace Evaluator {
         ConnectionLookup& connections()
         {
             return this->connections_;
+        }
+
+        /// Make the wells of a slot for this evaluation, unless done.
+        template <class Make>
+        void ensureWells(Wells& shared, Make&& make) const
+        {
+            const auto evaluation = this->evaluation_;
+            if (shared.wells_evaluation.load(std::memory_order_acquire) != evaluation) {
+                const std::lock_guard lock{shared.mutex};
+                if (shared.wells_evaluation.load(std::memory_order_relaxed) != evaluation) {
+                    shared.wells = make();
+                    shared.wells_evaluation.store(evaluation, std::memory_order_release);
+                }
+            }
+        }
+
+        /// Make the efficiency factors of a slot (0: rates, 1: totals) for
+        /// this evaluation, unless done.  Its wells are made.
+        template <class Make>
+        void ensureFactors(Wells& shared, const int variant, Make&& make) const
+        {
+            const auto evaluation = this->evaluation_;
+            auto& done = shared.factors_evaluation[variant];
+            if (done.load(std::memory_order_acquire) != evaluation) {
+                const std::lock_guard lock{shared.mutex};
+                if (done.load(std::memory_order_relaxed) != evaluation) {
+                    shared.factors[variant] = make();
+                    done.store(evaluation, std::memory_order_release);
+                }
+            }
         }
 
     private:
@@ -4975,10 +5069,60 @@ namespace Evaluator {
                             const SimulatorResults& simRes,
                             Opm::SummaryState&      st) const = 0;
 
+        /// What compute() gives.  Value: a value to store, through the
+        /// evaluator's slot.  NewSlot: a value to store, which first makes
+        /// the slot.  Serial: no value, call update().  SerialFirst: as
+        /// Serial, and update() makes the evaluator's slots.
+        enum class Outcome : unsigned char { None, Value, NewSlot, Serial, SerialFirst };
+
+        /// The value update() would store, without changing the summary
+        /// state, the evaluator or anything shared with other evaluators
+        /// but the EvalCache contents: for evaluations on several threads.
+        virtual Outcome compute(const std::size_t       /* sim_step */,
+                                const double            /* stepSize */,
+                                const InputData&        /* input */,
+                                const SimulatorResults& /* simRes */,
+                                const Opm::SummaryState& /* st */,
+                                double&                 /* value */) const
+        {
+            return Outcome::Serial;
+        }
+
+        /// Store a value from compute(), as update() does.
+        virtual void store(const double /* value */, Opm::SummaryState& /* st */) const
+        {}
+
+        /// Whether the vector uses the connection index of the EvalCache.
+        virtual bool usesConnections() const
+        {
+            return false;
+        }
+
+        bool hasSlot(const Opm::SummaryState& st) const
+        {
+            return st.slot_valid(this->slot_);
+        }
+
+        /// The stored values the evaluator's slot updates, if it has one.
+        void slotTargets(const Opm::SummaryState& st, std::vector<const double*>& targets) const
+        {
+            if (this->hasSlot(st)) {
+                targets.push_back(this->slot_.value);
+                if (this->slot_.typed != nullptr) {
+                    targets.push_back(this->slot_.typed);
+                }
+            }
+        }
+
     protected:
-        // Stored values of the evaluator's node in the summary state; the
-        // evaluators run one after the other.
+        // Stored values of the evaluator's node in the summary state.  It
+        // is made while no other evaluator runs.
         mutable Opm::SummaryState::UpdateSlot slot_{};
+
+        Outcome storeOutcome(const Opm::SummaryState& st) const
+        {
+            return this->hasSlot(st) ? Outcome::Value : Outcome::NewSlot;
+        }
     };
 
     bool useNumber(Opm::EclIO::SummaryNode::Category cat)
@@ -5037,22 +5181,90 @@ namespace Evaluator {
             namespace Timing = Opm::SummaryEvalTimings;
             Timing::Laps laps{Timing::enabled()};
 
+            double value{};
+            this->evaluate(sim_step, stepSize, input, simRes, st, false, laps, value);
+
+            updateValue(this->node_, value, st, this->slot_);
+            laps.lap(Timing::StateUpdates);
+            laps.finish(timingCategory(this->node_.category));
+        }
+
+        Outcome compute(const std::size_t        sim_step,
+                        const double             stepSize,
+                        const InputData&         input,
+                        const SimulatorResults&  simRes,
+                        const Opm::SummaryState& st,
+                        double&                  value) const override
+        {
+            if (! this->isComplete()) {
+                return Outcome::None;
+            }
+
+            if (this->need_wells_ && (input.cache != nullptr) &&
+                (this->wells_cache_ != input.cache))
+            {
+                // The slot of the vector's wells is made in update().
+                return Outcome::SerialFirst;
+            }
+
+            Opm::SummaryEvalTimings::Laps laps{false};
+            if (! this->evaluate(sim_step, stepSize, input, simRes, st, true, laps, value)) {
+                return Outcome::Serial;
+            }
+
+            return this->storeOutcome(st);
+        }
+
+        void store(const double value, Opm::SummaryState& st) const override
+        {
+            updateValue(this->node_, value, st, this->slot_);
+        }
+
+        bool usesConnections() const override
+        {
+            using Cat = ::Opm::EclIO::SummaryNode::Category;
+            return (this->node_.category == Cat::Connection)
+                || (this->node_.category == Cat::Completion);
+        }
+
+        /// The value of the vector, in output units.  With 'threaded' the
+        /// slot of the vector's wells is not made (it must be made), and
+        /// false (no value) means the vector needs update() instead.
+        bool evaluate(const std::size_t              sim_step,
+                      const double                   stepSize,
+                      const InputData&               input,
+                      const SimulatorResults&        simRes,
+                      const Opm::SummaryState&       st,
+                      const bool                     threaded,
+                      Opm::SummaryEvalTimings::Laps& laps,
+                      double&                        value) const
+        {
+            namespace Timing = Opm::SummaryEvalTimings;
+
             // The wells and efficiency factors are shared with the other
             // vectors of the same wells.
             EvalCache::Wells* shared = nullptr;
             if (this->need_wells_ && (input.cache != nullptr)) {
-                shared = this->sharedWells(*input.cache);
+                if (! threaded) {
+                    shared = this->sharedWells(*input.cache);
+                }
+                else if (this->wells_cache_ == input.cache) {
+                    shared = &input.cache->wells(this->wells_slot_);
+                }
             }
 
             std::vector<const Opm::Well*> own_wells{};
             if (shared != nullptr) {
-                if (shared->wells_evaluation != input.cache->evaluation()) {
-                    shared->wells = find_wells(input.sched, this->node_,
-                                               static_cast<int>(sim_step), input.reg);
-                    shared->wells_evaluation = input.cache->evaluation();
-                }
+                input.cache->ensureWells(*shared, [&]()
+                {
+                    return find_wells(input.sched, this->node_,
+                                      static_cast<int>(sim_step), input.reg);
+                });
             }
             else if (this->need_wells_) {
+                if (threaded) {
+                    return false;
+                }
                 own_wells = find_wells(input.sched, this->node_,
                                        static_cast<int>(sim_step), input.reg);
             }
@@ -5063,11 +5275,11 @@ namespace Evaluator {
             const EffFactors* factors = &eFac.factors;
             if (shared != nullptr) {
                 const auto variant = (this->node_.type == Opm::EclIO::SummaryNode::Type::Total) ? 1 : 0;
-                if (shared->factors_evaluation[variant] != input.cache->evaluation()) {
+                input.cache->ensureFactors(*shared, variant, [&]()
+                {
                     eFac.setFactors(this->node_, input.sched, wells, sim_step, simRes.wellSol);
-                    shared->factors[variant] = std::move(eFac.factors);
-                    shared->factors_evaluation[variant] = input.cache->evaluation();
-                }
+                    return std::move(eFac.factors);
+                });
                 factors = &shared->factors[variant];
             }
             else {
@@ -5107,9 +5319,8 @@ namespace Evaluator {
             const auto  prm  = this->fcn_(args);
             laps.lap(Timing::Functions);
 
-            updateValue(this->node_, usys.from_si(prm.unit, prm.value), st, this->slot_);
-            laps.lap(Timing::StateUpdates);
-            laps.finish(timingCategory(this->node_.category));
+            value = usys.from_si(prm.unit, prm.value);
+            return true;
         }
 
         void setNumber(const int numValue)
@@ -5325,19 +5536,38 @@ namespace Evaluator {
             , m_   (m)
         {}
 
-        void update(const std::size_t    /* sim_step */,
-                    const double         /* stepSize */,
+        void update(const std::size_t       sim_step,
+                    const double            stepSize,
                     const InputData&        input,
                     const SimulatorResults& simRes,
                     Opm::SummaryState&      st) const override
         {
+            double value{};
+            if (this->compute(sim_step, stepSize, input, simRes, st, value) != Outcome::None) {
+                this->store(value, st);
+            }
+        }
+
+        Outcome compute(const std::size_t    /* sim_step */,
+                        const double         /* stepSize */,
+                        const InputData&        input,
+                        const SimulatorResults& simRes,
+                        const Opm::SummaryState& st,
+                        double&                  value) const override
+        {
             auto xPos = simRes.block.find(this->lookupKey());
             if (xPos == simRes.block.end()) {
-                return;
+                return Outcome::None;
             }
 
             const auto& usys = input.es.getUnits();
-            updateValue(this->node_, usys.from_si(this->m_, xPos->second), st, this->slot_);
+            value = usys.from_si(this->m_, xPos->second);
+            return this->storeOutcome(st);
+        }
+
+        void store(const double value, Opm::SummaryState& st) const override
+        {
+            updateValue(this->node_, value, st, this->slot_);
         }
 
     private:
@@ -5415,19 +5645,38 @@ namespace Evaluator {
         , m_   (m)
         {}
 
-        void update(const std::size_t    /* sim_step */,
-                    const double         /* stepSize */,
+        void update(const std::size_t       sim_step,
+                    const double            stepSize,
                     const InputData&        input,
                     const SimulatorResults& simRes,
                     Opm::SummaryState&      st) const override
         {
+            double value{};
+            if (this->compute(sim_step, stepSize, input, simRes, st, value) != Outcome::None) {
+                this->store(value, st);
+            }
+        }
+
+        Outcome compute(const std::size_t    /* sim_step */,
+                        const double         /* stepSize */,
+                        const InputData&        input,
+                        const SimulatorResults& simRes,
+                        const Opm::SummaryState& st,
+                        double&                  value) const override
+        {
             auto xPos = simRes.aquifers.find(this->node_.number);
             if (xPos == simRes.aquifers.end()) {
-                return;
+                return Outcome::None;
             }
 
             const auto& usys = input.es.getUnits();
-            updateValue(this->node_, usys.from_si(this->m_, xPos->second.get(this->node_.keyword)), st, this->slot_);
+            value = usys.from_si(this->m_, xPos->second.get(this->node_.keyword));
+            return this->storeOutcome(st);
+        }
+
+        void store(const double value, Opm::SummaryState& st) const override
+        {
+            updateValue(this->node_, value, st, this->slot_);
         }
     private:
         Opm::EclIO::SummaryNode  node_;
@@ -5443,34 +5692,53 @@ namespace Evaluator {
             , m_   (m)
         {}
 
-        void update(const std::size_t    /* sim_step */,
-                    const double         /* stepSize */,
+        void update(const std::size_t       sim_step,
+                    const double            stepSize,
                     const InputData&        input,
                     const SimulatorResults& simRes,
                     Opm::SummaryState&      st) const override
         {
+            double value{};
+            if (this->compute(sim_step, stepSize, input, simRes, st, value) != Outcome::None) {
+                this->store(value, st);
+            }
+        }
+
+        Outcome compute(const std::size_t    /* sim_step */,
+                        const double         /* stepSize */,
+                        const InputData&        input,
+                        const SimulatorResults& simRes,
+                        const Opm::SummaryState& st,
+                        double&                  value) const override
+        {
             if (this->node_.number < 0) {
-                return;
+                return Outcome::None;
             }
 
             auto xPos = simRes.region.find(this->node_.keyword);
             if (xPos == simRes.region.end()) {
                 // Vector (e.g., RPR) not available from simulator.
                 // Typically at time zero.
-                return;
+                return Outcome::None;
             }
 
             const auto ix = this->index();
             if (ix >= xPos->second.size()) {
                 // Region ID outside active set (e.g., the node specifies
                 // region ID 12 when max(FIPNUM) == 10)
-                return;
+                return Outcome::None;
             }
 
             const auto  val  = xPos->second[ix];
             const auto& usys = input.es.getUnits();
 
-            updateValue(this->node_, usys.from_si(this->m_, val), st, this->slot_);
+            value = usys.from_si(this->m_, val);
+            return this->storeOutcome(st);
+        }
+
+        void store(const double value, Opm::SummaryState& st) const override
+        {
+            updateValue(this->node_, value, st, this->slot_);
         }
 
     private:
@@ -5497,30 +5765,49 @@ namespace Evaluator {
             this->analyzeKeyword();
         }
 
-        void update(const std::size_t    /* sim_step */,
+        void update(const std::size_t       sim_step,
                     const double            stepSize,
                     const InputData&        input,
                     const SimulatorResults& simRes,
                     Opm::SummaryState&      st) const override
         {
+            double value{};
+            if (this->compute(sim_step, stepSize, input, simRes, st, value) != Outcome::None) {
+                this->store(value, st);
+            }
+        }
+
+        Outcome compute(const std::size_t    /* sim_step */,
+                        const double            stepSize,
+                        const InputData&        input,
+                        const SimulatorResults& simRes,
+                        const Opm::SummaryState& st,
+                        double&                  value) const override
+        {
             if (this->component_ == Component::NumComponents) {
-                return;
+                return Outcome::None;
             }
 
             auto flows = simRes.ireg.find(this->regname_);
             if (flows == simRes.ireg.end()) {
-                return;
+                return Outcome::None;
             }
 
             auto flow = flows->second.getInterRegFlows(this->r1_, this->r2_);
             if (! flow.has_value()) {
-                return;
+                return Outcome::None;
             }
 
             const auto& usys = input.es.getUnits();
             const auto  val  = this->getValue(flow->first, flow->second, stepSize);
 
-            updateValue(this->node_, usys.from_si(this->m_, val), st, this->slot_);
+            value = usys.from_si(this->m_, val);
+            return this->storeOutcome(st);
+        }
+
+        void store(const double value, Opm::SummaryState& st) const override
+        {
+            updateValue(this->node_, value, st, this->slot_);
         }
 
     private:
@@ -5685,20 +5972,39 @@ namespace Evaluator {
             , m_   (m)
         {}
 
-        void update(const std::size_t    /* sim_step */,
-                    const double         /* stepSize */,
+        void update(const std::size_t       sim_step,
+                    const double            stepSize,
                     const InputData&        input,
                     const SimulatorResults& simRes,
                     Opm::SummaryState&      st) const override
         {
+            double value{};
+            if (this->compute(sim_step, stepSize, input, simRes, st, value) != Outcome::None) {
+                this->store(value, st);
+            }
+        }
+
+        Outcome compute(const std::size_t    /* sim_step */,
+                        const double         /* stepSize */,
+                        const InputData&        input,
+                        const SimulatorResults& simRes,
+                        const Opm::SummaryState& st,
+                        double&                  value) const override
+        {
             auto xPos = simRes.single.find(this->node_.keyword);
             if (xPos == simRes.single.end())
-                return;
+                return Outcome::None;
 
             const auto  val  = xPos->second;
             const auto& usys = input.es.getUnits();
 
-            updateValue(this->node_, usys.from_si(this->m_, val), st, this->slot_);
+            value = usys.from_si(this->m_, val);
+            return this->storeOutcome(st);
+        }
+
+        void store(const double value, Opm::SummaryState& st) const override
+        {
+            updateValue(this->node_, value, st, this->slot_);
         }
 
     private:
@@ -6833,6 +7139,35 @@ private:
     // Shared by the vectors of one evaluation, see Evaluator::EvalCache.
     mutable Evaluator::EvalCache evalCache_{};
 
+    // Evaluations of at least this many vectors run on the threads.
+    static constexpr std::size_t minThreadedEvaluators = 512;
+
+    // The vectors' outcomes and values of an evaluation on the threads.
+    mutable std::vector<Evaluator::Base::Outcome> outcomes_{};
+    mutable std::vector<double> values_{};
+
+    // Whether no two vectors share a slot, as last checked (slotsChecked_).
+    mutable bool slotsDistinct_{false};
+    mutable bool slotsChecked_{false};
+
+    // The evaluators of the SUMMARY section and the extra parameters, in
+    // the order of the evaluation, for the numbers of each in
+    // evaluatorSizes_, and whether one uses the connection index.
+    mutable std::vector<const Evaluator::Base*> evaluators_{};
+    mutable std::pair<std::size_t, std::size_t> evaluatorSizes_{};
+    mutable bool connectionVectors_{false};
+
+    /// Evaluate the vectors and the extra parameters on the threads, with
+    /// the same results as one after the other.  False: not done, they are
+    /// to be evaluated one after the other.
+    bool evaluateOnThreads(const int                          sim_step,
+                           const double                       duration,
+                           const Evaluator::InputData&        input,
+                           const Evaluator::SimulatorResults& simRes,
+                           SummaryState&                      st) const;
+
+    bool distinctSlots(const SummaryState& st) const;
+
     void configureTimeVector(const EclipseState& es, const std::string& kw);
     void configureTimeVectors(const EclipseState& es, const SummaryConfig& sumcfg);
 
@@ -7068,17 +7403,164 @@ eval(const int                    sim_step,
     namespace Timing = SummaryEvalTimings;
     Timing::Laps laps{Timing::enabled()};
 
-    for (auto& evalPtr : this->outputParameters_.getEvaluators()) {
-        evalPtr->update(sim_step, duration, input, simRes, st);
-    }
+    if (! this->evaluateOnThreads(sim_step, duration, input, simRes, st)) {
+        for (auto& evalPtr : this->outputParameters_.getEvaluators()) {
+            evalPtr->update(sim_step, duration, input, simRes, st);
+        }
 
-    for (const auto& paramPair : this->extra_parameters) {
-        paramPair.second->update(sim_step, duration, input, simRes, st);
+        for (const auto& paramPair : this->extra_parameters) {
+            paramPair.second->update(sim_step, duration, input, simRes, st);
+        }
     }
 
     laps.lap(Timing::Total);
 
     st.update_elapsed(duration);
+}
+
+bool
+Opm::out::Summary::SummaryImplementation::
+evaluateOnThreads(const int                          sim_step,
+                  const double                       duration,
+                  const Evaluator::InputData&        input,
+                  const Evaluator::SimulatorResults& simRes,
+                  SummaryState&                      st) const
+{
+#ifdef _OPENMP
+    using Outcome = Evaluator::Base::Outcome;
+
+    // The vectors of the SUMMARY section, then the extra parameters, in
+    // the order of the serial evaluation.
+    const auto& summaryEvaluators = this->outputParameters_.getEvaluators();
+    const auto sizes = std::pair { summaryEvaluators.size(), this->extra_parameters.size() };
+    if (this->evaluatorSizes_ != sizes) {
+        this->evaluators_.clear();
+        this->evaluators_.reserve(sizes.first + sizes.second);
+        for (const auto& evaluator : summaryEvaluators) {
+            this->evaluators_.push_back(evaluator.get());
+        }
+        for (const auto& paramPair : this->extra_parameters) {
+            this->evaluators_.push_back(paramPair.second.get());
+        }
+        this->connectionVectors_ = std::ranges::any_of(this->evaluators_, [](const auto* evaluator)
+                                                       { return evaluator->usesConnections(); });
+        this->slotsChecked_ = false;
+        this->evaluatorSizes_ = sizes;
+    }
+
+    const auto& evaluators = this->evaluators_;
+    const auto n = evaluators.size();
+    if ((n < minThreadedEvaluators) || (omp_get_max_threads() < 2) ||
+        (omp_in_parallel() != 0) || SummaryEvalTimings::enabled() ||
+        (input.cache == nullptr))
+    {
+        return false;
+    }
+    if (this->connectionVectors_) {
+        input.cache->connections().freeze(simRes.wellSol);
+    }
+
+    this->outcomes_.resize(n);
+    this->values_.resize(n);
+
+    const auto count = static_cast<std::ptrdiff_t>(n);
+    auto failed = count;
+    std::exception_ptr failure{};
+    bool newSlots = false;
+
+#pragma omp parallel for schedule(static) reduction(||: newSlots)
+    for (std::ptrdiff_t i = 0; i < count; ++i) {
+        auto outcome = Outcome::None;
+        try {
+            outcome = evaluators[i]->compute(sim_step, duration, input, simRes, st, this->values_[i]);
+        }
+        catch (...) {
+#pragma omp critical(opm_summary_eval_failure)
+            if (i < failed) {
+                failed = i;
+                failure = std::current_exception();
+            }
+        }
+        this->outcomes_[i] = outcome;
+        newSlots = newSlots || (outcome == Outcome::NewSlot) || (outcome == Outcome::SerialFirst);
+    }
+
+    input.cache->connections().thaw();
+
+    if ((failure != nullptr) || newSlots || ! this->slotsDistinct_) {
+        // One vector after the other, as in the serial evaluation: this
+        // makes the missing slots, and their entries in the summary state,
+        // in the same order.  Up to a failed vector, which then throws.
+        for (std::ptrdiff_t i = 0; i < failed; ++i) {
+            switch (this->outcomes_[i]) {
+            case Outcome::Value:
+            case Outcome::NewSlot:
+                evaluators[i]->store(this->values_[i], st);
+                break;
+
+            case Outcome::Serial:
+            case Outcome::SerialFirst:
+                evaluators[i]->update(sim_step, duration, input, simRes, st);
+                break;
+
+            case Outcome::None:
+                break;
+            }
+        }
+
+        if (failure != nullptr) {
+            std::rethrow_exception(failure);
+        }
+
+        if (newSlots || ! this->slotsChecked_) {
+            this->slotsDistinct_ = this->distinctSlots(st);
+            this->slotsChecked_ = true;
+        }
+
+        return true;
+    }
+
+    // Every vector with a value has its slot, and no two vectors share one.
+#pragma omp parallel for schedule(static)
+    for (std::ptrdiff_t i = 0; i < count; ++i) {
+        if (this->outcomes_[i] == Outcome::Value) {
+            evaluators[i]->store(this->values_[i], st);
+        }
+    }
+
+    // The vectors without a separate computation do not read the others.
+    for (std::ptrdiff_t i = 0; i < count; ++i) {
+        if (this->outcomes_[i] == Outcome::Serial) {
+            const auto hadSlot = evaluators[i]->hasSlot(st);
+            evaluators[i]->update(sim_step, duration, input, simRes, st);
+            if (! hadSlot && evaluators[i]->hasSlot(st)) {
+                this->slotsChecked_ = false;
+            }
+        }
+    }
+
+    return true;
+#else
+    static_cast<void>(sim_step);
+    static_cast<void>(duration);
+    static_cast<void>(input);
+    static_cast<void>(simRes);
+    static_cast<void>(st);
+    return false;
+#endif
+}
+
+bool
+Opm::out::Summary::SummaryImplementation::
+distinctSlots(const SummaryState& st) const
+{
+    auto targets = std::vector<const double*>{};
+    for (const auto* evaluator : this->evaluators_) {
+        evaluator->slotTargets(st, targets);
+    }
+
+    std::ranges::sort(targets);
+    return std::ranges::adjacent_find(targets) == targets.end();
 }
 
 void Opm::out::Summary::SummaryImplementation::write(const bool is_final_summary)

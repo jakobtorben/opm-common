@@ -117,6 +117,22 @@ public:
     /// \param[in] value Numerical value of field-level \p phase quantity.
     void add(Phase phase, double value);
 
+    /// Assign values of a particular quantity in all regions of a named
+    /// region set at once.
+    ///
+    /// Equivalent to calling add(region, phase, i + 1, values[i]) for each
+    /// element of \p values, in order.  Does nothing if \p values is empty.
+    ///
+    /// \param[in] region Region set name such as FIPNUM or FIPABC.
+    ///
+    /// \param[in] phase In-place quantity.
+    ///
+    /// \param[in] values Numerical values of \p phase quantity, indexed
+    ///   by region ID minus one.
+    void add(const std::string&         region,
+             Phase                      phase,
+             const std::vector<double>& values);
+
     /// Retrieve numerical value of particular quantity in specific region
     /// of named region set.
     ///
@@ -214,7 +230,12 @@ public:
     template<class Serializer>
     void serializeOp(Serializer& serializer)
     {
-        serializer(phase_values);
+        // Serialised as maps from region IDs to values.
+        auto values = serializer.isSerializing() ? this->valueMaps() : ValueMaps{};
+        serializer(values);
+        if (! serializer.isSerializing()) {
+            this->assignValueMaps(values);
+        }
     }
 
     /// Equality predicate.
@@ -226,9 +247,58 @@ public:
     bool operator==(const Inplace& rhs) const;
 
 private:
-    using ValueMap = std::unordered_map<std::size_t, double>;
-    using PhaseMap = std::unordered_map<Phase, ValueMap>;
+    /// Values of one quantity in the regions of one region set, by region
+    /// ID.  Region IDs are usually 1 to the number of regions, so the
+    /// values are stored densely.
+    class RegionValues
+    {
+    public:
+        /// Assign the value of region \p region_id.
+        void set(std::size_t region_id, double value);
+
+        /// Assign the values of regions 1 to values.size(), in order.
+        void set(const std::vector<double>& values);
+
+        /// Value of region \p region_id, or nullptr if not assigned.
+        const double* find(std::size_t region_id) const;
+
+        /// Largest assigned region ID.  Zero if none is assigned.
+        std::size_t maxId() const { return this->max_id_; }
+
+        /// Call \p f(region_id, value) for each assigned region, in the
+        /// order of the region IDs.
+        template <typename F>
+        void forEach(F&& f) const
+        {
+            for (std::size_t id = 0; id < this->assigned_.size(); ++id) {
+                if (this->assigned_[id]) {
+                    f(id, this->values_[id]);
+                }
+            }
+        }
+
+        /// Same assigned regions with equal values.
+        bool operator==(const RegionValues& rhs) const;
+
+    private:
+        std::vector<double> values_{};
+        std::vector<unsigned char> assigned_{};
+        std::size_t count_{0};
+        std::size_t max_id_{0};
+    };
+
+    using PhaseMap = std::unordered_map<Phase, RegionValues>;
     using RegionMap = std::unordered_map<std::string, PhaseMap>;
+
+    /// Serialised form of the values.
+    using ValueMaps = std::unordered_map<std::string,
+        std::unordered_map<Phase, std::unordered_map<std::size_t, double>>>;
+
+    /// The values as maps from region IDs to values.
+    ValueMaps valueMaps() const;
+
+    /// Replace the values with those of \p values.
+    void assignValueMaps(const ValueMaps& values);
 
     /// Numerical values of all registered quantities in all registered
     /// region sets.

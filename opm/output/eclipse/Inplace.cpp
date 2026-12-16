@@ -34,24 +34,15 @@ namespace {
 static const std::string FIELD_NAME = std::string{"FIELD"};
 static const std::size_t FIELD_ID   = 0;
 
-std::size_t region_max(const std::unordered_map<std::size_t, double>& region_map)
-{
-    return std::accumulate(region_map.begin(), region_map.end(), std::size_t{0},
-                           [](const std::size_t max, const auto& elm)
-                           {
-                               return std::max(max, elm.first);
-                           });
-}
-
-std::size_t
-phase_region_max(const std::unordered_map<Opm::Inplace::Phase, std::unordered_map<std::size_t, double>>& phase_map)
+template <typename PhaseMap>
+std::size_t phase_region_max(const PhaseMap& phase_map)
 {
     return std::accumulate(phase_map.begin(),
                            phase_map.end(),
                            std::size_t{0},
-        [](const std::size_t max, const auto& region_map)
+        [](const std::size_t max, const auto& region_values)
     {
-        return std::max(max, region_max(region_map.second));
+        return std::max(max, region_values.second.maxId());
     });
 }
 
@@ -130,12 +121,90 @@ std::string Inplace::EclString(const Phase phase)
     return it->second;
 }
 
+void Inplace::RegionValues::set(const std::size_t region_id, const double value)
+{
+    if (region_id >= this->values_.size()) {
+        this->values_.resize(region_id + 1, 0.0);
+        this->assigned_.resize(region_id + 1, 0);
+    }
+
+    if (! this->assigned_[region_id]) {
+        this->assigned_[region_id] = 1;
+        ++this->count_;
+        this->max_id_ = std::max(this->max_id_, region_id);
+    }
+
+    this->values_[region_id] = value;
+}
+
+void Inplace::RegionValues::set(const std::vector<double>& values)
+{
+    const auto n = values.size();
+    if (n + 1 > this->values_.size()) {
+        this->values_.resize(n + 1, 0.0);
+        this->assigned_.resize(n + 1, 0);
+    }
+
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto region_id = i + 1;
+        if (! this->assigned_[region_id]) {
+            this->assigned_[region_id] = 1;
+            ++this->count_;
+        }
+
+        this->values_[region_id] = values[i];
+    }
+
+    if (n > 0) {
+        this->max_id_ = std::max(this->max_id_, n);
+    }
+}
+
+const double* Inplace::RegionValues::find(const std::size_t region_id) const
+{
+    return ((region_id < this->assigned_.size()) && this->assigned_[region_id])
+        ? &this->values_[region_id]
+        : nullptr;
+}
+
+bool Inplace::RegionValues::operator==(const RegionValues& rhs) const
+{
+    if ((this->count_ != rhs.count_) || (this->max_id_ != rhs.max_id_)) {
+        return false;
+    }
+
+    // Both have assigned_ entries up to max_id_ if anything is assigned.
+    const auto n = (this->count_ == 0) ? std::size_t{0} : this->max_id_ + 1;
+    for (std::size_t id = 0; id < n; ++id) {
+        if (this->assigned_[id] != rhs.assigned_[id]) {
+            return false;
+        }
+
+        if (this->assigned_[id] && !(this->values_[id] == rhs.values_[id])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 void Inplace::add(const std::string&   region,
                   const Inplace::Phase phase,
                   const std::size_t    region_id,
                   const double         value)
 {
-    this->phase_values[region][phase][region_id] = value;
+    this->phase_values[region][phase].set(region_id, value);
+}
+
+void Inplace::add(const std::string&         region,
+                  const Inplace::Phase       phase,
+                  const std::vector<double>& values)
+{
+    if (values.empty()) {
+        return;
+    }
+
+    this->phase_values[region][phase].set(values);
 }
 
 void Inplace::add(Inplace::Phase phase, double value)
@@ -162,15 +231,15 @@ double Inplace::get(const std::string&   region,
         };
     }
 
-    auto value_iter = phase_iter->second.find(region_id);
-    if (value_iter == phase_iter->second.end()) {
+    const auto* value = phase_iter->second.find(region_id);
+    if (value == nullptr) {
         throw std::logic_error {
             fmt::format("No such region id: {}:{}:{}",
                         region, static_cast<int>(phase), region_id)
         };
     }
 
-    return value_iter->second;
+    return *value;
 }
 
 double Inplace::get(Inplace::Phase phase) const
@@ -192,8 +261,7 @@ bool Inplace::has(const std::string& region,
         return false;
     }
 
-    return phase_iter->second.find(region_id)
-        != phase_iter->second.end();
+    return phase_iter->second.find(region_id) != nullptr;
 }
 
 bool Inplace::has(Phase phase) const
@@ -245,9 +313,12 @@ Inplace::get_vector(const std::string& region,
         };
     }
 
-    for (const auto& [region_id, value] : phase_iter->second) {
-        v[region_id - 1] = value;
-    }
+    phase_iter->second.forEach([&v](const std::size_t region_id, const double value)
+    {
+        if (region_id > 0) {
+            v[region_id - 1] = value;
+        }
+    });
 
     return v;
 }
@@ -308,6 +379,37 @@ const std::vector<Inplace::Phase>& Inplace::mixingPhases()
 bool Inplace::operator==(const Inplace& rhs) const
 {
     return this->phase_values == rhs.phase_values;
+}
+
+Inplace::ValueMaps Inplace::valueMaps() const
+{
+    auto values = ValueMaps{};
+    for (const auto& [region, phase_map] : this->phase_values) {
+        auto& phases = values[region];
+        for (const auto& [phase, region_values] : phase_map) {
+            auto& value_map = phases[phase];
+            region_values.forEach([&value_map](const std::size_t region_id, const double value)
+            {
+                value_map.emplace(region_id, value);
+            });
+        }
+    }
+
+    return values;
+}
+
+void Inplace::assignValueMaps(const ValueMaps& values)
+{
+    this->phase_values.clear();
+    for (const auto& [region, phases] : values) {
+        auto& phase_map = this->phase_values[region];
+        for (const auto& [phase, value_map] : phases) {
+            auto& region_values = phase_map[phase];
+            for (const auto& [region_id, value] : value_map) {
+                region_values.set(region_id, value);
+            }
+        }
+    }
 }
 
 } // namespace Opm

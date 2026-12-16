@@ -22,6 +22,9 @@
 
 #include <opm/output/eclipse/Inplace.hpp>
 
+#include <opm/common/utility/MemPacker.hpp>
+#include <opm/common/utility/Serializer.hpp>
+
 #include <exception>
 #include <vector>
 
@@ -64,6 +67,59 @@ BOOST_AUTO_TEST_CASE(TESTInplace)
         const std::vector<double> e1 = {0,0,100,0,0,50};
         BOOST_CHECK_MESSAGE(v1 == e1, "In-place oil content must match expected");
     }
+}
+
+BOOST_AUTO_TEST_CASE(Inplace_Region_Set)
+{
+    const auto values = std::vector<double> { 1.5, 0.0, -2.25, 4.0 };
+
+    Inplace bulk;
+    bulk.add("FIPNUM", Inplace::Phase::OIL, values);
+    bulk.add("FIPNUM", Inplace::Phase::GAS, std::vector<double>{});
+    bulk.add(Inplace::Phase::OIL, 3.25);
+
+    Inplace single;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        single.add("FIPNUM", Inplace::Phase::OIL, i + 1, values[i]);
+    }
+    single.add(Inplace::Phase::OIL, 3.25);
+
+    BOOST_CHECK_MESSAGE(bulk == single, "Values of a region set must equal those added one at a time");
+    BOOST_CHECK_EQUAL(bulk.max_region("FIPNUM"), 4);
+    BOOST_CHECK_EQUAL(bulk.get("FIPNUM", Inplace::Phase::OIL, 3), -2.25);
+    BOOST_CHECK(! bulk.has("FIPNUM", Inplace::Phase::OIL, 0));
+    BOOST_CHECK(! bulk.has("FIPNUM", Inplace::Phase::OIL, 5));
+    BOOST_CHECK(! bulk.has("FIPNUM", Inplace::Phase::GAS, 1));
+    BOOST_CHECK_THROW(bulk.get_vector("FIPNUM", Inplace::Phase::GAS), std::exception);
+    BOOST_CHECK_MESSAGE(bulk.get_vector("FIPNUM", Inplace::Phase::OIL) == values,
+                        "Region set vector must match the values added");
+
+    // Overwriting part of a region set keeps the other regions.
+    bulk.add("FIPNUM", Inplace::Phase::OIL, std::vector<double>{ 7.0 });
+    BOOST_CHECK_EQUAL(bulk.get("FIPNUM", Inplace::Phase::OIL, 1), 7.0);
+    BOOST_CHECK_EQUAL(bulk.get("FIPNUM", Inplace::Phase::OIL, 4), 4.0);
+    BOOST_CHECK_EQUAL(bulk.max_region(), 4);
+    BOOST_CHECK(! (bulk == single));
+}
+
+BOOST_AUTO_TEST_CASE(Inplace_Serialization)
+{
+    Inplace oip;
+    oip.add("FIPNUM", Inplace::Phase::OIL, 3, 100.0);
+    oip.add("FIPNUM", Inplace::Phase::OIL, 6, 50.0);
+    oip.add("FIPABC", Inplace::Phase::WATER, std::vector<double>{ 1.0, 2.0 });
+    oip.add(Inplace::Phase::GAS, 12.5);
+
+    Serialization::MemPacker packer;
+    Serializer ser(packer);
+    ser.pack(oip);
+    Inplace out;
+    ser.unpack(out);
+
+    BOOST_CHECK_MESSAGE(out == oip, "Unpacked in-place values must equal the packed ones");
+    BOOST_CHECK_EQUAL(out.max_region("FIPNUM"), 6);
+    BOOST_CHECK_THROW(out.get("FIPNUM", Inplace::Phase::OIL, 4), std::exception);
+    BOOST_CHECK_EQUAL(out.get(Inplace::Phase::GAS), 12.5);
 }
 
 BOOST_AUTO_TEST_CASE(InPlace_Phases)

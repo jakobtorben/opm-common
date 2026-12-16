@@ -4785,40 +4785,6 @@ bool need_wells(const Opm::EclIO::SummaryNode& node)
     };
 }
 
-void updateValue(const Opm::EclIO::SummaryNode& node, const double value, Opm::SummaryState& st)
-{
-    using Cat = Opm::EclIO::SummaryNode::Category;
-
-    switch (node.category) {
-    case Cat::Well:
-        st.update_well_var(node.wgname, node.keyword, value);
-        break;
-
-    case Cat::Group:
-    case Cat::Node:
-        st.update_group_var(node.wgname, node.keyword, node.type, value);
-        break;
-
-    case Cat::Connection:
-        st.update_conn_var(node.wgname, node.keyword, node.type, node.number, value);
-        break;
-
-    case Cat::Segment:
-        st.update_segment_var(node.wgname, node.keyword, node.number, value);
-        break;
-
-    case Cat::Region:
-        st.update_region_var(node.fip_region.value_or("FIPNUM"),
-                             node.keyword.substr(0, 5),
-                             node.number, value);
-        break;
-
-    default:
-        st.update(node.unique_key(), value);
-        break;
-    }
-}
-
 Opm::SummaryState::UpdateSlot
 makeUpdateSlot(const Opm::EclIO::SummaryNode& node, Opm::SummaryState& st)
 {
@@ -4848,8 +4814,9 @@ makeUpdateSlot(const Opm::EclIO::SummaryNode& node, Opm::SummaryState& st)
     }
 }
 
-/// As updateValue() above, through the stored values of the node in
-/// \p slot, which is made again when it is not valid for \p st.
+/// Update the value of \p node in \p st, as the update_*() function of
+/// its category does, through the stored values of the node in \p slot,
+/// which is made again when it is not valid for \p st.
 void updateValue(const Opm::EclIO::SummaryNode& node, const double value,
                  Opm::SummaryState& st, Opm::SummaryState::UpdateSlot& slot)
 {

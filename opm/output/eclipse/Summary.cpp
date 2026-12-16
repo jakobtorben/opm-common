@@ -21,6 +21,7 @@
 */
 
 #include <opm/output/eclipse/Summary.hpp>
+#include <opm/output/eclipse/SummaryEvalTimings.hpp>
 
 #include <opm/common/OpmLog/OpmLog.hpp>
 #include <opm/common/OpmLog/KeywordLocation.hpp>
@@ -4836,6 +4837,24 @@ namespace Evaluator {
                   (cat == Cat::Miscellaneous));
     }
 
+    Opm::SummaryEvalTimings::Part
+    timingCategory(const Opm::EclIO::SummaryNode::Category cat)
+    {
+        using Cat = Opm::EclIO::SummaryNode::Category;
+        namespace Timing = Opm::SummaryEvalTimings;
+        switch (cat) {
+        case Cat::Well:       return Timing::WellVectors;
+        case Cat::Group:
+        case Cat::Node:       return Timing::GroupVectors;
+        case Cat::Field:      return Timing::FieldVectors;
+        case Cat::Region:     return Timing::RegionVectors;
+        case Cat::Connection:
+        case Cat::Completion: return Timing::ConnectionVectors;
+        case Cat::Segment:    return Timing::SegmentVectors;
+        default:              return Timing::OtherVectors;
+        }
+    }
+
     class FunctionRelation : public Base
     {
     public:
@@ -4860,13 +4879,18 @@ namespace Evaluator {
                 return;
             }
 
+            namespace Timing = Opm::SummaryEvalTimings;
+            Timing::Laps laps{Timing::enabled()};
+
             const auto wells = this->need_wells_
                 ? find_wells(input.sched, this->node_,
                              static_cast<int>(sim_step), input.reg)
                 : std::vector<const Opm::Well*>{};
+            laps.lap(Timing::WellLists);
 
             EfficiencyFactor eFac{};
             eFac.setFactors(this->node_, input.sched, wells, sim_step, simRes.wellSol);
+            laps.lap(Timing::EfficiencyFactors);
 
             const fn_args args {
                 .schedule_wells = wells,
@@ -4896,8 +4920,11 @@ namespace Evaluator {
 
             const auto& usys = input.es.getUnits();
             const auto  prm  = this->fcn_(args);
+            laps.lap(Timing::Functions);
 
             updateValue(this->node_, usys.from_si(prm.unit, prm.value), st);
+            laps.lap(Timing::StateUpdates);
+            laps.finish(timingCategory(this->node_.category));
         }
 
         void setNumber(const int numValue)
@@ -6807,6 +6834,9 @@ eval(const int                    sim_step,
         .reg_var_coll = values.reg_var_coll
     };
 
+    namespace Timing = SummaryEvalTimings;
+    Timing::Laps laps{Timing::enabled()};
+
     for (auto& evalPtr : this->outputParameters_.getEvaluators()) {
         evalPtr->update(sim_step, duration, input, simRes, st);
     }
@@ -6814,6 +6844,8 @@ eval(const int                    sim_step,
     for (const auto& paramPair : this->extra_parameters) {
         paramPair.second->update(sim_step, duration, input, simRes, st);
     }
+
+    laps.lap(Timing::Total);
 
     st.update_elapsed(duration);
 }

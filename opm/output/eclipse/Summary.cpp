@@ -84,7 +84,9 @@
 #include <cctype>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <ctime>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -761,6 +763,48 @@ private:
 };
 
 /*
+ * Positions of the connections of the wells by global cell index, made on
+ * first use within one summary evaluation.  The connection vectors of a well
+ * otherwise each search all connections of the well.  Holds the first
+ * connection of an index, as the search does, and so gives the same
+ * connection.  Must be cleared before the connections change.
+ */
+class ConnectionLookup
+{
+public:
+    // Wells with at most this many connections are searched.
+    static constexpr std::size_t maxSearchSize = 16;
+
+    void clear()
+    {
+        this->index_.clear();
+    }
+
+    std::vector<Opm::data::Connection>::const_iterator
+    find(const std::vector<Opm::data::Connection>& connections,
+         const std::size_t                         global_index)
+    {
+        auto [pos, inserted] = this->index_.try_emplace(&connections);
+        auto& index = pos->second;
+        if (inserted) {
+            index.reserve(connections.size());
+            for (std::size_t i = 0; i < connections.size(); ++i) {
+                index.try_emplace(connections[i].index, i);
+            }
+        }
+
+        const auto it = index.find(global_index);
+        return (it != index.end())
+            ? connections.begin() + it->second
+            : connections.end();
+    }
+
+private:
+    std::unordered_map<const std::vector<Opm::data::Connection>*,
+                       std::unordered_map<std::size_t, std::size_t>> index_{};
+};
+
+/*
  * All functions must have the same parameters, so they're gathered in a struct
  * and functions use whatever information they care about.
  *
@@ -783,7 +827,7 @@ struct fn_args
     const Opm::out::RegionCache& regionCache;
     const Opm::EclipseGrid& grid;
     const Opm::Schedule& schedule;
-    const EffFactors eff_factors{};
+    const EffFactors& eff_factors;
     const Opm::Inplace* initial_inplace{nullptr};
     const Opm::Inplace& inplace;
     const Opm::UnitSystem& unit_system;
@@ -801,6 +845,10 @@ struct fn_args
 
     const Opm::data::RegionVariableMapping* reg_var_map{nullptr};
     const Opm::RegionVariableCollection* reg_var_coll{nullptr};
+
+    // Positions of the connections of the wells for this evaluation, if
+    // given; see matchConnection().
+    ConnectionLookup* connection_lookup{nullptr};
 };
 
 /* Since there are several enums in opm scattered about more-or-less
@@ -1377,10 +1425,13 @@ matchConnection(const std::vector<Opm::data::Connection>& connections, const fn_
                                (const Opm::data::Connection& c)
                                { return (c.lgr_grid == lgr_grid_match)
                                      && (c.index    == lgr_cell_match); })
-        : std::ranges::find_if(connections,
-                               [global_index = static_cast<std::size_t>(args.num - 1)]
-                               (const Opm::data::Connection& c)
-                               { return c.index == global_index; });
+        : ((args.connection_lookup != nullptr)
+           && (connections.size() > ConnectionLookup::maxSearchSize))
+            ? args.connection_lookup->find(connections, static_cast<std::size_t>(args.num - 1))
+            : std::ranges::find_if(connections,
+                                   [global_index = static_cast<std::size_t>(args.num - 1)]
+                                   (const Opm::data::Connection& c)
+                                   { return c.index == global_index; });
 }
 
 template <bool injection>
@@ -4827,6 +4878,64 @@ void EfficiencyFactor::setFactors(const Opm::EclIO::SummaryNode&       node,
 }
 
 namespace Evaluator {
+    /// Data shared by the summary vectors of one evaluation: the wells and
+    /// efficiency factors of the vectors, by the wells they use, and the
+    /// connection positions of the wells.  These depend only on the node,
+    /// the report step and the well solution, which are the same for all
+    /// vectors of an evaluation.  The vectors of the same wells share a
+    /// slot, which is kept between evaluations; its contents are valid for
+    /// the evaluation that made them.
+    class EvalCache
+    {
+    public:
+        struct Wells
+        {
+            std::uint64_t wells_evaluation{0};
+            std::vector<const Opm::Well*> wells{};
+
+            // For rates and for totals.
+            std::array<std::uint64_t, 2> factors_evaluation{};
+            std::array<EffFactors, 2> factors{};
+        };
+
+        /// Start an evaluation: the data of the previous one are not used.
+        void newEvaluation()
+        {
+            ++this->evaluation_;
+            this->connections_.clear();
+        }
+
+        std::uint64_t evaluation() const
+        {
+            return this->evaluation_;
+        }
+
+        std::size_t slot(const std::string& key)
+        {
+            const auto [pos, inserted] = this->slots_.try_emplace(key, this->wells_.size());
+            if (inserted) {
+                this->wells_.emplace_back();
+            }
+            return pos->second;
+        }
+
+        Wells& wells(const std::size_t slot)
+        {
+            return this->wells_[slot];
+        }
+
+        ConnectionLookup& connections()
+        {
+            return this->connections_;
+        }
+
+    private:
+        std::uint64_t evaluation_{0};
+        std::unordered_map<std::string, std::size_t> slots_{};
+        std::deque<Wells> wells_{};
+        ConnectionLookup connections_{};
+    };
+
     struct InputData
     {
         const Opm::EclipseState& es;
@@ -4834,6 +4943,7 @@ namespace Evaluator {
         const Opm::EclipseGrid& grid;
         const Opm::out::RegionCache& reg;
         const Opm::Inplace* initial_inplace;
+        EvalCache* cache{nullptr};
     };
 
     struct SimulatorResults
@@ -4927,14 +5037,42 @@ namespace Evaluator {
             namespace Timing = Opm::SummaryEvalTimings;
             Timing::Laps laps{Timing::enabled()};
 
-            const auto wells = this->need_wells_
-                ? find_wells(input.sched, this->node_,
-                             static_cast<int>(sim_step), input.reg)
-                : std::vector<const Opm::Well*>{};
+            // The wells and efficiency factors are shared with the other
+            // vectors of the same wells.
+            EvalCache::Wells* shared = nullptr;
+            if (this->need_wells_ && (input.cache != nullptr)) {
+                shared = this->sharedWells(*input.cache);
+            }
+
+            std::vector<const Opm::Well*> own_wells{};
+            if (shared != nullptr) {
+                if (shared->wells_evaluation != input.cache->evaluation()) {
+                    shared->wells = find_wells(input.sched, this->node_,
+                                               static_cast<int>(sim_step), input.reg);
+                    shared->wells_evaluation = input.cache->evaluation();
+                }
+            }
+            else if (this->need_wells_) {
+                own_wells = find_wells(input.sched, this->node_,
+                                       static_cast<int>(sim_step), input.reg);
+            }
+            const auto& wells = (shared != nullptr) ? shared->wells : own_wells;
             laps.lap(Timing::WellLists);
 
             EfficiencyFactor eFac{};
-            eFac.setFactors(this->node_, input.sched, wells, sim_step, simRes.wellSol);
+            const EffFactors* factors = &eFac.factors;
+            if (shared != nullptr) {
+                const auto variant = (this->node_.type == Opm::EclIO::SummaryNode::Type::Total) ? 1 : 0;
+                if (shared->factors_evaluation[variant] != input.cache->evaluation()) {
+                    eFac.setFactors(this->node_, input.sched, wells, sim_step, simRes.wellSol);
+                    shared->factors[variant] = std::move(eFac.factors);
+                    shared->factors_evaluation[variant] = input.cache->evaluation();
+                }
+                factors = &shared->factors[variant];
+            }
+            else {
+                eFac.setFactors(this->node_, input.sched, wells, sim_step, simRes.wellSol);
+            }
             laps.lap(Timing::EfficiencyFactors);
 
             const fn_args args {
@@ -4952,7 +5090,7 @@ namespace Evaluator {
                 .regionCache = input.reg,
                 .grid = input.grid,
                 .schedule = input.sched,
-                .eff_factors = std::move(eFac.factors),
+                .eff_factors = *factors,
                 .initial_inplace = input.initial_inplace,
                 .inplace = simRes.inplace,
                 .unit_system = input.sched.getUnits(),
@@ -4960,7 +5098,9 @@ namespace Evaluator {
                 .lgr_grid_filter = std::nullopt,
                 .lgr_cell_filter = std::nullopt,
                 .reg_var_map = simRes.reg_var_map,
-                .reg_var_coll = simRes.reg_var_coll
+                .reg_var_coll = simRes.reg_var_coll,
+                .connection_lookup = (input.cache != nullptr)
+                    ? &input.cache->connections() : nullptr
             };
 
             const auto& usys = input.es.getUnits();
@@ -4998,6 +5138,48 @@ namespace Evaluator {
         bool                    use_number_;
         bool                    need_wells_;
         State                   state_;
+
+        // The slot of the vector's wells in an EvalCache, made on first
+        // use, when the node is complete.
+        mutable const EvalCache* wells_cache_{nullptr};
+        mutable std::size_t wells_slot_{0};
+
+        // The wells of the vector in the cache, or nullptr if the vector
+        // does not share them.  The key identifies everything find_wells()
+        // and EfficiencyFactor::setFactors() use of the node besides the
+        // type (rate or total), which selects the factors in the slot.
+        EvalCache::Wells* sharedWells(EvalCache& cache) const
+        {
+            if (this->wells_cache_ != &cache) {
+                using Cat = ::Opm::EclIO::SummaryNode::Category;
+                std::string key{};
+                switch (this->node_.category) {
+                case Cat::Well:
+                case Cat::Connection:
+                case Cat::Completion:
+                case Cat::Segment:
+                    key = this->node_.lgr.has_value()
+                        ? fmt::format("W:{}:{}", this->node_.wgname, this->node_.lgr->name)
+                        : "W:" + this->node_.wgname;
+                    break;
+                case Cat::Field:
+                    key = "F";
+                    break;
+                case Cat::Group:
+                    key = "G:" + this->node_.wgname;
+                    break;
+                case Cat::Region:
+                    key = fmt::format("R:{}:{}", this->node_.fip_region.value_or(""),
+                                      this->node_.number);
+                    break;
+                default:
+                    return nullptr;
+                }
+                this->wells_slot_ = cache.slot(key);
+                this->wells_cache_ = &cache;
+            }
+            return &cache.wells(this->wells_slot_);
+        }
 
         std::string group_name() const
         {
@@ -5114,7 +5296,7 @@ namespace Evaluator {
                 .regionCache = input.reg,
                 .grid = input.grid,
                 .schedule = input.sched,
-                .eff_factors = std::move(eFac.factors),
+                .eff_factors = eFac.factors,
                 .initial_inplace = input.initial_inplace,
                 .inplace = simRes.inplace,
                 .unit_system = input.sched.getUnits(),
@@ -6648,6 +6830,9 @@ private:
     /// of those vectors will need to be activated for the new connections.
     std::unordered_map<std::string, std::unordered_set<std::string>> extraConnVectors_{};
 
+    // Shared by the vectors of one evaluation, see Evaluator::EvalCache.
+    mutable Evaluator::EvalCache evalCache_{};
+
     void configureTimeVector(const EclipseState& es, const std::string& kw);
     void configureTimeVectors(const EclipseState& es, const SummaryConfig& sumcfg);
 
@@ -6831,9 +7016,10 @@ eval(const int                    sim_step,
     st.update("TIMESTEP", this->es_.get().getUnits()
               .from_si(Opm::UnitSystem::measure::time, duration));
 
+    this->evalCache_.newEvaluation();
     const Evaluator::InputData input {
         this->es_, this->sched_, this->grid_, this->regCache_,
-        values.inplace.initial
+        values.inplace.initial, &this->evalCache_
     };
 
     const auto& well_solution = (values.well_solution != nullptr)

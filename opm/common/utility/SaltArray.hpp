@@ -206,8 +206,10 @@ public:
      */
     OPM_HOST_DEVICE SaltArray()
     {
-        for (auto& elem : saltData_) {
-            elem = T(0.0);
+        // Index loops here and in the unit converters below: device code that writes through a
+        // range-for reference into these small arrays faults on AMD gfx1201 (ROCm 7.1).
+        for (std::size_t i = 0; i < saltData_.size(); ++i) {
+            saltData_[i] = T(0.0);
         }
     }
 
@@ -502,8 +504,8 @@ struct SaltUnitConverter<SaltMassFraction, SaltMolality>
         }
 
         T s = 1.0 - saltArray.sum();
-        for (auto& elem : molalityArray) {
-            elem /= s;
+        for (std::size_t i = 0; i < molalityArray.size(); ++i) {
+            molalityArray[static_cast<SaltIndex>(i)] /= s;
         }
 
         return molalityArray;
@@ -532,8 +534,8 @@ struct SaltUnitConverter<SaltMassFraction, SaltMoleFraction>
             s += moleFracArray[sIdx] - saltArray[sIdx];
         }
 
-        for (auto& elem : moleFracArray) {
-            elem /= s;
+        for (std::size_t i = 0; i < moleFracArray.size(); ++i) {
+            moleFracArray[static_cast<SaltIndex>(i)] /= s;
         }
 
         return moleFracArray;
@@ -562,8 +564,8 @@ struct SaltUnitConverter<SaltMoleFraction, SaltMassFraction>
             s += massFracArray[sIdx] - saltArray[sIdx] * 18.01518e-3;
         }
 
-        for (auto& elem : massFracArray) {
-            elem /= s;
+        for (std::size_t i = 0; i < massFracArray.size(); ++i) {
+            massFracArray[static_cast<SaltIndex>(i)] /= s;
         }
 
         return massFracArray;
@@ -591,8 +593,8 @@ struct SaltUnitConverter<SaltMoleFraction, SaltMolality>
         }
 
         T s = 1.0 - saltArray.sum();
-        for (auto& elem : molalityArray) {
-            elem /= s;
+        for (std::size_t i = 0; i < molalityArray.size(); ++i) {
+            molalityArray[static_cast<SaltIndex>(i)] /= s;
         }
 
         return molalityArray;
@@ -621,8 +623,8 @@ struct SaltUnitConverter<SaltMolality, SaltMoleFraction>
             s += moleFracArray[sIdx];
         }
 
-        for (auto& elem : moleFracArray) {
-            elem /= s;
+        for (std::size_t i = 0; i < moleFracArray.size(); ++i) {
+            moleFracArray[static_cast<SaltIndex>(i)] /= s;
         }
 
         return moleFracArray;
@@ -651,8 +653,8 @@ struct SaltUnitConverter<SaltMolality, SaltMassFraction>
             s += massFracArray[sIdx];
         }
 
-        for (auto& elem : massFracArray) {
-            elem /= s;
+        for (std::size_t i = 0; i < massFracArray.size(); ++i) {
+            massFracArray[static_cast<SaltIndex>(i)] /= s;
         }
 
         return massFracArray;
